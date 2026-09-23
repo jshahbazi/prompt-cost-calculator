@@ -1,0 +1,47 @@
+# A short agentic coding session: stable context (tools + system + AGENTS.md),
+# then a conversation whose requests are spaced out in time. The 7-minute
+# pause before req 4 outlives a 5m cache, so the whole prefix is re-written;
+# compare `--ttl 1h` to see whether the 2x write price pays for itself.
+#
+#   uv run prompt-cost session examples/coding_session.yaml
+model: claude-opus-5
+ttl: 5m                # 5m | 1h
+caching: auto          # auto | system | tail | none
+tool_choice: auto      # auto | any | tool | none
+inference_geo: global  # global | us (1.1x)
+speed: standard        # standard | fast
+batch: false
+tokenizer: auto        # auto | api | vertex | estimate
+
+context:
+  builtin_tools: [bash, text_editor]
+  system: "You are a careful senior engineer working in this monorepo."
+  claude_md:
+    # A path (relative to this file) to your real AGENTS.md / CLAUDE.md, or a
+    # known size. This stands in for a ~4k-token AGENTS.md.
+    - {tokens: 4006, id: agents-md}
+  # files: [path/to/spec.md]      # any other stable inputs
+
+requests:
+  - label: ask
+    user: "Add retry with jittered backoff to the billing client and cover it with a unit test."
+    duration: 35s
+    thinking_tokens: 1800
+    output_tokens: 400             # includes the tool_use call
+  - label: read file
+    gap: 2s                        # tool ran for 2s after the response finished
+    tool_results: {tokens: 6200}   # file contents returned by the tool
+    duration: 50s
+    thinking_tokens: 900
+    output_tokens: 2600            # the edit
+  - label: run tests
+    gap: 40s
+    tool_results: {tokens: 1500}
+    duration: 20s
+    output: "Tests pass. The retry helper now backs off with full jitter, capped at 30s."
+  - label: follow-up after a break
+    gap: 7m
+    user: "Also log the attempt count (no payloads)."
+    duration: 30s
+    thinking_tokens: 600
+    output_tokens: 900

@@ -1,0 +1,44 @@
+[project]
+name = "prompt-cost-calculator"
+version = "0.1.0"
+description = "Actual Claude prompt costs, prompt caching included, on the Claude API or Vertex AI"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # count_tokens on the Claude API and on Vertex AI (GCP ADC).
+    "anthropic[vertex]>=0.39.0",
+    "pyyaml>=6.0.2",
+]
+
+[project.scripts]
+prompt-cost = "prompt_cost.cli:main"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.15.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "types-pyyaml>=6.0",
+]
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["prompt_cost"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+packages = ["prompt_cost"]

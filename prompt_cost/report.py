@@ -1,0 +1,328 @@
+"""Plain-text and JSON rendering for simulator and transcript results."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import asdict
+from datetime import datetime
+from typing import Any
+
+from .pricing import (
+    PRICING_AS_OF,
+    PRICING_SOURCE,
+    VERTEX_PRICING_AS_OF,
+    VERTEX_PRICING_SOURCE,
+)
+from .sim import Settings, SimResult, _fmt_secs, unit_rates
+from .transcript import TranscriptResult
+
+
+def usd(x: float) -> str:
+    if x == 0:
+        return "$0"
+    if abs(x) < 0.01:
+        return f"${x:.5f}"
+    return f"${x:,.4f}"
+
+
+def _table(headers: list[str], rows: list[list[str]], right: set[int]) -> str:
+    widths = [
+        max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)
+    ]
+
+    def fmt(cells: list[str]) -> str:
+        return "  ".join(
+            c.rjust(w) if i in right else c.ljust(w)
+            for i, (c, w) in enumerate(zip(cells, widths, strict=True))
+        )
+
+    return "\n".join([fmt(headers), fmt(["-" * w for w in widths]), *(fmt(r) for r in rows)])
+
+
+def _when(ts: float) -> str:
+    return f"{datetime.fromtimestamp(ts):%m-%d %H:%M:%S}"
+
+
+def _source(platform: str) -> str:
+    if platform == "vertex":
+        return f"{VERTEX_PRICING_SOURCE} (as of {VERTEX_PRICING_AS_OF})"
+    return f"{PRICING_SOURCE} (as of {PRICING_AS_OF})"
+
+
+def _rates(settings: Settings) -> str:
+    r = unit_rates(settings.model, settings)
+    where = "Claude API" if settings.platform == "anthropic" else f"Vertex {settings.endpoint}"
+    return (
+        f"{settings.model.name} on {where}: "
+        + "  ".join(f"{k} ${v:.4g}" for k, v in r.items())
+        + "  (per MTok, modifiers applied; <200K-input tier)"
+    )
+
+
+def render_sim(
+    result: SimResult,
+    what_if: dict[str, float] | None,
+    token_backend: str,
+    prefix_labels: list[tuple[str, int]],
+) -> str:
+    s = result.settings
+    out = [f"Pricing: {_source(s.platform)}", _rates(s)]
+    mods = [f"TTL {s.ttl}", f"caching={s.caching}"]
+    if s.platform == "vertex":
+        mods.append(f"Vertex endpoint {s.endpoint}")
+    if s.batch:
+        mods.append("batch 0.5x")
+    if s.geo_us:
+        mods.append("inference_geo=us 1.1x")
+    if s.fast:
+        mods.append("fast mode")
+    out.append("Settings: " + ", ".join(mods))
+    out.append(f"Tokens: {token_backend}")
+    if prefix_labels:
+        out.append("\nStable context (cached prefix):")
+        for label, n in prefix_labels:
+            out.append(f"  {label:<40} {n:>10,} tok")
+
+    rows = []
+    for r in result.rows:
+        rows.append(
+            [
+                r.label + ("" if r.counted else " (warm-up, excluded)"),
+                "-" if r.gap is None else _fmt_secs(r.gap),
+                _fmt_secs(r.duration) if r.duration else "-",
+                f"{r.total_input:,}",
+                f"{r.uncached:,}",
+                f"{r.cache_write:,}",
+                f"{r.cache_read:,}",
+                f"{r.output:,}",
+                usd(r.cost["total"]),
+                r.cache_event,
+            ]
+        )
+    out.append("")
+    out.append(
+        _table(
+            [
+                "request",
+                "gap",
+                "took",
+                "input",
+                "uncached",
+                "cache-wr",
+                "cache-rd",
+                "output",
+                "cost",
+                "cache",
+            ],
+            rows,
+            right={1, 2, 3, 4, 5, 6, 7, 8},
+        )
+    )
+    out.append("")
+    out.append(
+        _breakdown(
+            {
+                k: result.total(k)
+                for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
+            }
+        )
+    )
+    thinking = result.tokens("thinking")
+    if thinking:
+        out.append(f"  (output includes {thinking:,} thinking tokens)")
+    if what_if:
+        out.append("\nSame traffic under other policies:")
+        actual = result.total("total")
+        for name, total in what_if.items():
+            delta = total - actual
+            out.append(
+                f"  {name:<18} {usd(total):>12}   ({'+' if delta >= 0 else '-'}{usd(abs(delta))})"
+            )
+    notes = list(s.model.notes) + result.warnings
+    if notes:
+        out.append("\nNotes:")
+        out.extend(f"  - {n}" for n in dict.fromkeys(notes))
+    return "\n".join(out)
+
+
+def _breakdown(parts: dict[str, float]) -> str:
+    lines = ["Cost breakdown:"]
+    for k in ("input", "cache_write", "cache_read", "output", "web_search"):
+        if parts.get(k):
+            lines.append(f"  {k.replace('_', ' '):<14} {usd(parts[k]):>12}")
+    lines.append(f"  {'TOTAL':<14} {usd(parts['total']):>12}")
+    return "\n".join(lines)
+
+
+def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5) -> str:
+    rows = result.rows
+    out = [
+        f"Pricing: {_source(result.platform)}"
+        + (f", endpoint {result.endpoint}" if result.platform == "vertex" else "")
+        + "; costs are list price "
+        "(a Claude subscription does not bill these)"
+    ]
+    out.append(
+        "Files: "
+        + ", ".join(str(f) for f in result.files[:1])
+        + (f" + {len(result.files) - 1} subagent transcript(s)" if len(result.files) > 1 else "")
+    )
+    if not rows:
+        out.append("No billable assistant messages found.")
+        return "\n".join(out)
+    t0, t1 = rows[0].timestamp, rows[-1].timestamp
+    out.append(
+        f"Span: {datetime.fromtimestamp(t0):%Y-%m-%d %H:%M} -> "
+        f"{datetime.fromtimestamp(t1):%Y-%m-%d %H:%M} ({_fmt_secs(t1 - t0)}), "
+        f"{len(rows)} API requests"
+    )
+
+    by: dict[tuple[str, str], list[Any]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0.0])
+    for r in rows:
+        agg = by[(r.stream if r.stream == "main" else "subagents", r.model)]
+        for i, v in enumerate(
+            (1, r.uncached, r.write_5m + r.write_1h, r.read, r.output, r.thinking)
+        ):
+            agg[i] += v
+        agg[6] += r.cost["total"]
+    table = [
+        [stream, model, f"{a[0]}", f"{a[1]:,}", f"{a[2]:,}", f"{a[3]:,}", f"{a[4]:,}", usd(a[6])]
+        for (stream, model), a in sorted(by.items())
+    ]
+    out.append("")
+    out.append(
+        _table(
+            ["stream", "model", "reqs", "uncached", "cache-wr", "cache-rd", "output", "cost"],
+            table,
+            right={2, 3, 4, 5, 6, 7},
+        )
+    )
+    out.append("")
+    out.append(
+        _breakdown(
+            {
+                k: result.total(k)
+                for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
+            }
+        )
+    )
+    w5, w1 = result.tokens("write_5m"), result.tokens("write_1h")
+    out.append(
+        f"  cache writes: {w5:,} tok @5m, {w1:,} tok @1h; "
+        f"thinking: {result.tokens('thinking'):,} of {result.tokens('output'):,} output tok"
+    )
+
+    total_in = sum(r.total_input for r in rows)
+    hit = result.tokens("read") / total_in if total_in else 0
+    nocache = result.uncached_equivalent()
+    out.append(f"\nCache hit rate: {hit:.1%} of {total_in:,} input tokens")
+    out.append(
+        f"Without caching this session would cost {usd(nocache)} "
+        f"(caching saved {usd(nocache - result.total('total'))})"
+    )
+
+    misses = [r for r in rows if r.cache_note]
+    if misses:
+        penalty = sum(r.miss_penalty for r in misses)
+        out.append(f"\nCache misses: {len(misses)} (re-write premium {usd(penalty)})")
+        for r in misses[:10]:
+            out.append(
+                f"  {_when(r.timestamp)}  {r.stream:<24} "
+                f"{r.write_5m + r.write_1h:>9,} tok written  {usd(r.miss_penalty):>10}  "
+                f"{r.cache_note}"
+            )
+        if len(misses) > 10:
+            out.append(f"  ... {len(misses) - 10} more")
+
+    ranked = sorted(rows, key=lambda r: r.cost["total"], reverse=True)[:top]
+    out.append(f"\nMost expensive {len(ranked)} requests:")
+    for r in ranked:
+        out.append(
+            f"  {_when(r.timestamp)}  {r.stream:<24} {usd(r.cost['total']):>10}  "
+            f"in {r.total_input:,} (rd {r.read:,} / wr {r.write_5m + r.write_1h:,}) "
+            f"out {r.output:,}"
+        )
+
+    if per_request:
+        table = [
+            [
+                _when(r.timestamp),
+                r.stream,
+                "-" if r.gap is None else _fmt_secs(r.gap),
+                f"{r.uncached:,}",
+                f"{r.write_5m + r.write_1h:,}",
+                f"{r.read:,}",
+                f"{r.output:,}",
+                usd(r.cost["total"]),
+                r.cache_note,
+            ]
+            for r in rows
+        ]
+        out.append("")
+        out.append(
+            _table(
+                [
+                    "time",
+                    "stream",
+                    "gap",
+                    "uncached",
+                    "cache-wr",
+                    "cache-rd",
+                    "output",
+                    "cost",
+                    "note",
+                ],
+                table,
+                right={2, 3, 4, 5, 6, 7},
+            )
+        )
+    if result.skipped:
+        out.append(
+            "\nSkipped (unpriced model): "
+            + ", ".join(f"{k} x{v}" for k, v in result.skipped.items())
+        )
+    for w in dict.fromkeys(result.warnings):
+        out.append(f"  - {w}")
+    return "\n".join(out)
+
+
+def sim_json(result: SimResult, what_if: dict[str, float] | None, exact: bool) -> dict[str, Any]:
+    s = result.settings
+    return {
+        "pricing_source": _source(s.platform),
+        "model": s.model.model_id,
+        "settings": {
+            "platform": s.platform,
+            "endpoint": s.endpoint,
+            "ttl": s.ttl,
+            "caching": s.caching,
+            "batch": s.batch,
+            "inference_geo": "us" if s.geo_us else "global",
+            "fast": s.fast,
+        },
+        "exact_tokens": exact,
+        "requests": [asdict(r) for r in result.rows],
+        "totals": {
+            k: result.total(k)
+            for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
+        },
+        "what_if": what_if,
+        "warnings": result.warnings,
+    }
+
+
+def transcript_json(result: TranscriptResult) -> dict[str, Any]:
+    return {
+        "pricing_source": _source(result.platform),
+        "platform": result.platform,
+        "endpoint": result.endpoint,
+        "files": [str(f) for f in result.files],
+        "requests": [asdict(r) for r in result.rows],
+        "totals": {
+            k: result.total(k)
+            for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
+        },
+        "uncached_equivalent": result.uncached_equivalent(),
+        "cache_miss_penalty": sum(r.miss_penalty for r in result.rows),
+        "skipped": result.skipped,
+    }
