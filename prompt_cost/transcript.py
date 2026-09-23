@@ -1,9 +1,11 @@
-"""Exact cost of a real Claude Code session from its JSONL transcript.
+"""Exact list-price cost of a real Claude Code session from its JSONL transcript.
 
-Every assistant message in a Claude Code transcript carries the API's own
+Every assistant message in a Claude Code transcript carries the provider's own
 ``usage`` block (uncached input, cache writes split by 5m/1h TTL, cache reads,
 output, thinking, server-tool counts, speed, inference_geo). Pricing those
-fields is the actual bill for the session at API rates -- no token estimation.
+fields gives the session's actual usage at the selected platform's list prices
+-- no token estimation. Transcripts do not record which platform served the
+request, so callers choose ``--platform`` and, for Vertex, ``--endpoint``.
 
 A streamed message is written as several JSONL lines sharing one message id;
 they are collapsed to one request. Subagent transcripts live next to the
