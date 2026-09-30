@@ -35,7 +35,7 @@ def test_resolve_model_accepts_platform_spellings(raw: str, expected: str) -> No
 
 def test_resolve_model_rejects_unknown() -> None:
     with pytest.raises(KeyError):
-        resolve_model("gpt-5")
+        resolve_model("unknown-model")
 
 
 def test_price_usage_matches_published_rates() -> None:

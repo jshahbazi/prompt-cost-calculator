@@ -1,8 +1,9 @@
-"""prompt-cost: recorded Claude usage and request cost estimates, caching included.
+"""prompt-cost: recorded usage and request cost estimates, caching included.
 
 estimate    one request built from files/flags (prompt, CLAUDE.md, tools, output, timing)
 session     a timed multi-request scenario file (YAML/JSON) with cache expiry
 transcript  price a real Claude Code session's recorded billing attempts
+usage       price OpenAI, Anthropic, or Bedrock JSON/JSONL response usage
 models      the price table
 """
 
@@ -16,18 +17,14 @@ from typing import Any
 
 from . import report
 from .pricing import (
-    MODELS,
     PLATFORMS,
-    PRICING_AS_OF,
-    PRICING_SOURCE,
-    VERTEX_AVAILABILITY,
-    VERTEX_ENDPOINT_MULT,
-    VERTEX_PRICING_AS_OF,
-    VERTEX_PRICING_SOURCE,
+    cache_policy,
+    platform_models,
 )
 from .scenario import Loaded, load, load_file, parse_duration
 from .sim import Settings, policy_comparisons, simulate, unit_rates
 from .transcript import find_transcript, load_transcript
+from .usage import load_usage
 
 
 def _source(value: str | None) -> Any:
@@ -42,14 +39,14 @@ def _source(value: str | None) -> Any:
 
 
 def _common(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--model", help="model id (default claude-opus-5)")
-    p.add_argument("--ttl", choices=["5m", "1h"], help="cache TTL for writes (default 5m)")
+    p.add_argument("--model", help="model id (default depends on platform)")
+    p.add_argument("--ttl", choices=["5m", "30m", "1h"], help="provider-supported cache TTL")
     p.add_argument(
         "--caching",
         choices=["auto", "system", "tail", "none"],
         help="auto = breakpoint after stable context + last block (default)",
     )
-    p.add_argument("--batch", action="store_true", default=None, help="Batch API (50%% off)")
+    p.add_argument("--batch", action="store_true", default=None, help="published Batch API rates")
     p.add_argument(
         "--geo",
         choices=["global", "us"],
@@ -61,13 +58,12 @@ def _common(p: argparse.ArgumentParser) -> None:
         action="store_const",
         const="fast",
         dest="speed",
-        help="fast mode (Opus 5.5 / 5 / 4.8)",
+        help="fast mode where published for the selected model/platform",
     )
     p.add_argument(
         "--tokenizer",
         choices=["auto", "api", "vertex", "estimate"],
-        help="auto = Claude API if ANTHROPIC_API_KEY, else Vertex if a project is set, "
-        "else a character estimate",
+        help="auto = Claude API/Vertex where configured; OpenAI and Bedrock use local estimates",
     )
     _platform_args(p)
     p.add_argument(
@@ -83,13 +79,17 @@ def _platform_args(p: argparse.ArgumentParser, defaults: bool = False) -> None:
         "--platform",
         choices=list(PLATFORMS),
         default="anthropic" if defaults else None,
-        help="whose price list: anthropic (Claude API, default) or vertex (Google Cloud)",
+        help="price list: anthropic, vertex, openai, or bedrock (default anthropic)",
     )
     p.add_argument(
         "--endpoint",
-        choices=list(VERTEX_ENDPOINT_MULT),
         default="global" if defaults else None,
-        help="Vertex endpoint: global (list price) or a regional/multi-region one (+10%%)",
+        help="Vertex endpoint, or Bedrock route: global, us, regional (model-dependent)",
+    )
+    p.add_argument(
+        "--region",
+        default="us-east-1" if defaults else None,
+        help="Bedrock source region (default us-east-1)",
     )
 
 
@@ -107,6 +107,7 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
             "vertex_project",
             "platform",
             "endpoint",
+            "region",
         )
     }
 
@@ -182,9 +183,15 @@ def cmd_session(a: argparse.Namespace) -> int:
 
 
 def cmd_transcript(a: argparse.Namespace) -> int:
+    if a.platform == "openai":
+        raise ValueError("transcript reads Claude Code logs; use usage for OpenAI responses")
     path = find_transcript(a.ref)
     result = load_transcript(
-        path, include_subagents=not a.no_subagents, platform=a.platform, endpoint=a.endpoint
+        path,
+        include_subagents=not a.no_subagents,
+        platform=a.platform,
+        endpoint=a.endpoint,
+        region=a.region,
     )
     if a.json:
         print(json.dumps(report.transcript_json(result), indent=2, default=str))
@@ -194,39 +201,58 @@ def cmd_transcript(a: argparse.Namespace) -> int:
 
 
 def cmd_models(a: argparse.Namespace) -> int:
-    if a.platform == "vertex":
-        print(
-            f"{VERTEX_PRICING_SOURCE} (as of {VERTEX_PRICING_AS_OF}); endpoint {a.endpoint}; "
-            "USD per million tokens\n"
-        )
-        models = [m for m in MODELS.values() if m.model_id in VERTEX_AVAILABILITY]
-    else:
-        print(f"{PRICING_SOURCE} (as of {PRICING_AS_OF}); USD per million tokens\n")
-        models = list(MODELS.values())
+    print(f"{report._source(a.platform)}; endpoint {a.endpoint}; USD per million tokens\n")
+    models = platform_models(a.platform, a.endpoint, a.region)
     rows = []
     for m in models:
-        r = unit_rates(m, Settings(m, platform=a.platform, endpoint=a.endpoint))
-        fast = "-"
-        if m.fast_input and a.platform == "anthropic":
-            fast = f"{m.fast_input:g}/{m.fast_output:g}"
-        listed = ""
-        if a.platform == "vertex" and a.endpoint not in VERTEX_AVAILABILITY[m.model_id]:
-            listed = "not offered here"
+        policy = cache_policy(m, a.platform)
+        r = unit_rates(m, Settings(m, platform=a.platform, endpoint=a.endpoint, region=a.region))
+        writes = r.get("cache-write", r.get("5m-write"))
         rows.append(
-            [m.model_id, *(f"{v:.4g}" for v in r.values()), fast, f"{m.min_cacheable:,}", listed]
+            [
+                m.model_id,
+                *(
+                    _format_rate(v)
+                    for v in (r["input"], writes, r.get("1h-write"), r["cache-read"], r["output"])
+                ),
+                f"{policy.min_cacheable:,}",
+                "/".join(policy.ttls) if policy.simulated else "usage only",
+            ]
         )
-    headers = ["model", "input", "5m-write", "1h-write", "cache-read", "output", "fast in/out"]
-    print(report._table([*headers, "min-cache", ""], rows, right={1, 2, 3, 4, 5, 7}))
-    if a.platform == "vertex":
-        print(
-            "\nModifiers: batch 0.5x | regional/multi-region endpoints 1.1x | Sonnet 4.5 >=200K "
-            "input: all tokens at $6/$22.50 | web search $10/1k | no fast mode"
-        )
+    headers = [
+        "model",
+        "input",
+        "cache-write",
+        "1h-write",
+        "cache-read",
+        "output",
+        "min-cache",
+        "cache TTL",
+    ]
+    print(report._table(headers, rows, right={1, 2, 3, 4, 5, 6}))
+    print("\nStandard short-context rates. '-' means unavailable. Model/route/tier checks apply.")
+    return 0
+
+
+def _format_rate(value: float | None) -> str:
+    return "-" if value is None else f"{value:.4g}"
+
+
+def cmd_usage(a: argparse.Namespace) -> int:
+    result = load_usage(
+        None if a.file == "-" else Path(a.file),
+        model=a.model,
+        platform=a.platform,
+        endpoint=a.endpoint,
+        region=a.region,
+        batch=a.batch,
+        fast=a.fast,
+        ttl=a.ttl,
+    )
+    if a.json:
+        print(json.dumps(result, indent=2, default=str))
     else:
-        print(
-            "\nModifiers: batch 0.5x | inference_geo=us 1.1x (4.6+) | web search $10/1k | "
-            "cache multipliers stack on fast-mode rates"
-        )
+        print(report.render_usage(result))
     return 0
 
 
@@ -300,6 +326,16 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser("models", help="print the price table")
     _platform_args(m, defaults=True)
     m.set_defaults(func=cmd_models)
+
+    u = sub.add_parser("usage", help="price recorded API response usage (JSON or JSONL)")
+    u.add_argument("file", nargs="?", default="-", help="response/usage file, or '-' for stdin")
+    u.add_argument("--model", help="required for bare usage counters without a model")
+    u.add_argument("--ttl", choices=["5m", "30m", "1h"], help="TTL for unsplit Claude cache writes")
+    u.add_argument("--batch", action="store_true")
+    u.add_argument("--fast", action="store_true")
+    u.add_argument("--json", action="store_true")
+    _platform_args(u, defaults=True)
+    u.set_defaults(func=cmd_usage, endpoint=None)
     return ap
 
 

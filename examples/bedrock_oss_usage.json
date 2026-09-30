@@ -1,0 +1,8 @@
+{
+  "model": "openai.gpt-oss-120b",
+  "usage": {
+    "prompt_tokens": 2000,
+    "completion_tokens": 200,
+    "total_tokens": 2200
+  }
+}

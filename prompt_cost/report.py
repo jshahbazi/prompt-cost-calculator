@@ -8,10 +8,11 @@ from datetime import datetime
 from typing import Any
 
 from .pricing import (
+    BEDROCK_PRICING_AS_OF,
+    OPENAI_PRICING_AS_OF,
     PRICING_AS_OF,
-    PRICING_SOURCE,
     VERTEX_PRICING_AS_OF,
-    VERTEX_PRICING_SOURCE,
+    pricing_source,
 )
 from .sim import PolicyComparison, Settings, SimResult, _fmt_secs, unit_rates
 from .transcript import TranscriptResult
@@ -44,18 +45,27 @@ def _when(ts: float) -> str:
 
 
 def _source(platform: str) -> str:
-    if platform == "vertex":
-        return f"{VERTEX_PRICING_SOURCE} (as of {VERTEX_PRICING_AS_OF})"
-    return f"{PRICING_SOURCE} (as of {PRICING_AS_OF})"
+    date = {
+        "anthropic": PRICING_AS_OF,
+        "vertex": VERTEX_PRICING_AS_OF,
+        "openai": OPENAI_PRICING_AS_OF,
+        "bedrock": BEDROCK_PRICING_AS_OF,
+    }[platform]
+    return f"{pricing_source(platform)} (as of {date})"
 
 
 def _rates(settings: Settings) -> str:
     r = unit_rates(settings.model, settings)
-    where = "Claude API" if settings.platform == "anthropic" else f"Vertex {settings.endpoint}"
+    where = {
+        "anthropic": "Claude API",
+        "openai": "OpenAI API",
+        "vertex": f"Vertex {settings.endpoint}",
+        "bedrock": f"Bedrock {settings.region}/{settings.endpoint}",
+    }[settings.platform]
     return (
         f"{settings.model.name} on {where}: "
-        + "  ".join(f"{k} ${v:.4g}" for k, v in r.items())
-        + "  (per MTok, modifiers applied; <200K-input tier)"
+        + "  ".join(f"{k} {'-' if v is None else f'${v:.4g}'}" for k, v in r.items())
+        + "  (per MTok, modifiers applied; short-context tier)"
     )
 
 
@@ -68,11 +78,17 @@ def render_sim(
 ) -> str:
     s = result.settings
     out = [f"Pricing: {_source(s.platform)}", _rates(s)]
-    mods = [f"TTL {s.ttl}", f"caching={s.caching}"]
+    mods = [f"caching={s.caching}"]
+    if s.caching != "none":
+        mods.insert(0, f"TTL {s.ttl}")
     if s.platform == "vertex":
         mods.append(f"Vertex endpoint {s.endpoint}")
+    elif s.platform == "bedrock":
+        mods.append(f"Bedrock source region {s.region}, route {s.endpoint}")
     if s.batch:
-        mods.append("batch 0.5x")
+        mods.append(
+            "batch published rates" if s.platform in {"openai", "bedrock"} else "batch 0.5x"
+        )
     if s.geo_us:
         mods.append("inference_geo=us 1.1x")
     if s.fast:
@@ -183,6 +199,7 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
     out = [
         f"Pricing: {_source(result.platform)}"
         + (f", endpoint {result.endpoint}" if result.platform == "vertex" else "")
+        + (f", {result.region}/{result.endpoint}" if result.platform == "bedrock" else "")
         + "; costs are list price "
         "(a Claude subscription does not bill these)"
     ]
@@ -331,7 +348,7 @@ def _transcript_notes(result: TranscriptResult) -> list[str]:
     notes = []
     if result.skipped:
         notes.append(
-            "\nSkipped (unpriced billable attempts): "
+            "\nSkipped attempts: "
             + ", ".join(f"{k} x{v}" for k, v in result.skipped.items())
         )
     notes.extend(f"  - {w}" for w in dict.fromkeys(result.warnings))
@@ -352,6 +369,7 @@ def sim_json(
         "settings": {
             "platform": s.platform,
             "endpoint": s.endpoint,
+            "region": s.region,
             "ttl": s.ttl,
             "caching": s.caching,
             "batch": s.batch,
@@ -380,6 +398,7 @@ def transcript_json(result: TranscriptResult) -> dict[str, Any]:
         "pricing_source": _source(result.platform),
         "platform": result.platform,
         "endpoint": result.endpoint,
+        "region": result.region,
         "status": result.status,
         "complete": result.complete,
         "files": [str(f) for f in result.files],
@@ -395,3 +414,34 @@ def transcript_json(result: TranscriptResult) -> dict[str, Any]:
         "skipped": result.skipped,
         "warnings": list(dict.fromkeys(result.warnings)),
     }
+
+
+def render_usage(result: dict[str, Any]) -> str:
+    out = [
+        f"Pricing: {_source(result['platform'])}",
+        f"Recorded usage on {result['platform']} ({result['endpoint']}, {result['region']})",
+        f"Status: {result['status']}",
+    ]
+    rows = []
+    for request in result["requests"]:
+        t = request["tokens"]
+        rows.append(
+            [
+                request["model"],
+                f"{t['input']:,}",
+                f"{t['cache_read']:,}",
+                f"{t['cache_write']:,}",
+                f"{t['output']:,}",
+                usd(request["cost"]["total"]),
+            ]
+        )
+    out.append(
+        _table(
+            ["model", "input", "cache-read", "cache-write", "output", "cost"],
+            rows,
+            right={1, 2, 3, 4, 5},
+        )
+    )
+    out.append(_breakdown(result["cost"]))
+    out.extend(f"  - {warning}" for warning in dict.fromkeys(result["warnings"]))
+    return "\n".join(out)

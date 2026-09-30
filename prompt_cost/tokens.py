@@ -38,13 +38,23 @@ class TokenCounter:
         method: str = "auto",
         vertex_project: str | None = None,
         vertex_region: str | None = None,
+        *,
+        platform: str = "anthropic",
+        provider: str = "anthropic",
     ) -> None:
         if method not in BACKENDS:
             raise ValueError(f"tokenizer must be one of {', '.join(BACKENDS)} (got {method!r})")
+        self.platform, self.provider = platform, provider
+        if provider == "openai" and method in {"api", "vertex"}:
+            raise ValueError("OpenAI token counting supports only --tokenizer estimate")
+        if platform == "bedrock" and method in {"api", "vertex"}:
+            raise ValueError("Bedrock token counting supports only --tokenizer estimate")
         self.vertex_project = vertex_project or os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID")
         self.vertex_region = vertex_region or os.environ.get("CLOUD_ML_REGION") or "global"
         if method == "auto":
-            if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
+            if provider == "openai" or platform == "bedrock":
+                method = "estimate"
+            elif os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
                 method = "api"
             elif self.vertex_project:
                 method = "vertex"
@@ -66,6 +76,10 @@ class TokenCounter:
             )
         else:
             source = "count_tokens estimate on the Claude API"
+        if provider == "openai":
+            source = "OpenAI-compatible character estimate"
+        elif platform == "bedrock":
+            source = "Bedrock character estimate"
         self.provenance = [source]
 
     @property
@@ -94,6 +108,9 @@ class TokenCounter:
     def count_tools(self, tools: list[Any], model: ModelPrice, tool_choice: str) -> int | None:
         """API-estimated tokens added by tools, or None for the local backend."""
         if self.method == "estimate" or not tools:
+            if tools and self.provider == "openai":
+                self.note_estimate("local JSON tool definition estimate")
+                return estimate_tokens(json.dumps(tools, sort_keys=True), model)
             return None
         body = json.dumps(tools, sort_keys=True)
         return self._raw("a", model.model_id, body, tool_choice) - self._raw("a", model.model_id)
@@ -141,7 +158,7 @@ class TokenCounter:
 
 def estimate_tokens(text: str, model: ModelPrice) -> int:
     n = len(text) / CHARS_PER_TOKEN
-    if model.new_tokenizer:
+    if model.provider != "openai" and model.new_tokenizer:
         n *= NEW_TOKENIZER_INFLATION
     return max(round(n), 1)
 

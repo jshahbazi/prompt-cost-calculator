@@ -43,7 +43,9 @@ from .pricing import (
     VERTEX_LONG_CONTEXT_THRESHOLD,
     WEB_SEARCH_USD,
     ModelPrice,
+    cache_policy,
     platform_problems,
+    provider_rates,
 )
 
 
@@ -85,26 +87,51 @@ class Settings:
     batch: bool = False
     geo_us: bool = False
     fast: bool = False
-    platform: str = "anthropic"  # anthropic | vertex
-    endpoint: str = "global"  # vertex endpoint (global, us, eu, us-east5, ...)
+    platform: str = "anthropic"
+    endpoint: str = "global"
+    region: str = "us-east-1"  # Bedrock source region
 
     def validate(self) -> list[str]:
-        errors, _ = platform_problems(self.model, self.platform, self.endpoint)
+        errors, _ = platform_problems(
+            self.model, self.platform, self.endpoint, batch=self.batch, region=self.region
+        )
         if self.platform == "vertex":
             if self.fast:
                 errors.append("fast mode is not available on Vertex AI")
             if self.geo_us:
                 errors.append("inference_geo is first-party only; on Vertex pick --endpoint us")
-        if self.ttl not in TTL_SECONDS:
-            errors.append(f"ttl must be 5m or 1h (got {self.ttl!r})")
+        policy = cache_policy(self.model, self.platform)
+        if self.caching != "none" and self.ttl not in policy.ttls:
+            errors.append(f"ttl must be one of {', '.join(policy.ttls)} (got {self.ttl!r})")
+        if not policy.simulated and self.caching != "none":
+            errors.append(
+                f"cache simulation is unavailable for {self.model.name} on {self.platform}; "
+                "use --caching none, or the usage command with recorded cached-token counts"
+            )
         if self.caching not in {"auto", "system", "tail", "none"}:
             errors.append(f"caching must be auto, system, tail, or none (got {self.caching!r})")
-        if self.fast and self.model.fast_input is None:
+        if self.fast and self.platform in {"anthropic", "vertex"} and self.model.fast_input is None:
             errors.append(f"fast mode is not available on {self.model.name}")
         if self.fast and self.batch:
             errors.append("fast mode is not available with the Batch API")
         if self.geo_us and not self.model.geo_supported:
             errors.append(f"inference_geo is not supported on {self.model.name} (API returns 400)")
+        if self.platform in {"openai", "bedrock"}:
+            if self.geo_us:
+                errors.append("--geo applies to the Claude API; select a supported --endpoint")
+            try:
+                rates = provider_rates(
+                    self.model,
+                    self.platform,
+                    self.endpoint,
+                    self.region,
+                    batch=self.batch,
+                    fast=self.fast,
+                )
+                if self.caching != "none" and rates.cache_read is None:
+                    errors.append("cached-input pricing is unavailable for this model and tier")
+            except ValueError as exc:
+                errors.append(str(exc))
         return errors
 
 
@@ -122,6 +149,8 @@ def price_usage(
     batch: bool = False,
     platform: str = "anthropic",
     endpoint: str = "global",
+    region: str = "us-east-1",
+    write: int = 0,
 ) -> dict[str, float]:
     """USD cost of one request's usage.
 
@@ -130,12 +159,51 @@ def price_usage(
     Vertex: the same multipliers on Vertex list prices, times the endpoint
     multiplier, plus Vertex's long-context and published batch exceptions.
     """
+    if any(n < 0 for n in (uncached, write_5m, write_1h, read, output, web_searches, write)):
+        raise ValueError("usage counters must be nonnegative")
+    if platform in {"openai", "bedrock"}:
+        if geo_us:
+            raise ValueError("inference_geo applies to the Claude API")
+        rates = provider_rates(
+            model,
+            platform,
+            endpoint,
+            region,
+            batch=batch,
+            fast=fast,
+            total_input=uncached + write_5m + write_1h + write + read,
+        )
+
+        def charge(tokens: int, rate: float | None, category: str) -> float:
+            if tokens and rate is None:
+                raise ValueError(f"{category} is unsupported for {model.name} on {platform}")
+            return tokens * (rate or 0.0) / 1_000_000
+
+        if web_searches:
+            raise ValueError("web-search tool fees are not modeled for OpenAI or Bedrock")
+        parts = {
+            "input": charge(uncached, rates.input, "input"),
+            "cache_write": (
+                charge(write, rates.cache_write, "cache writes")
+                + charge(write_5m, rates.write_5m, "5m cache writes")
+                + charge(write_1h, rates.write_1h, "1h cache writes")
+            ),
+            "cache_read": charge(read, rates.cache_read, "cache reads"),
+            "output": charge(output, rates.output, "output"),
+            "web_search": 0.0,
+        }
+        parts["total"] = sum(parts.values())
+        return parts
+    if model.provider != "anthropic":
+        raise ValueError(f"{model.name} cannot be priced on {platform}")
+    if write:
+        raise ValueError("Claude cache writes require a 5m or 1h TTL")
     base_in = model.fast_input if fast and model.fast_input else model.input
     base_out = model.fast_output if fast and model.fast_output else model.output
-    region = 1.0
+    regional_mult = 1.0
     batch_in = batch_out = None
     if platform == "vertex":
-        region = VERTEX_ENDPOINT_MULT.get(endpoint, 1.0)
+        regional_mult = VERTEX_ENDPOINT_MULT.get(endpoint, 1.0)
         total_in = uncached + write_5m + write_1h + read
         long_rates = VERTEX_LONG_CONTEXT.get(model.model_id)
         if long_rates and total_in >= VERTEX_LONG_CONTEXT_THRESHOLD:
@@ -143,7 +211,7 @@ def price_usage(
         override = VERTEX_BATCH_OVERRIDES.get((model.model_id, endpoint))
         if batch and override:
             batch_in, batch_out = override
-    mult = region * (US_GEO_MULT if geo_us else 1.0) * (BATCH_MULT if batch else 1.0)
+    mult = regional_mult * (US_GEO_MULT if geo_us else 1.0) * (BATCH_MULT if batch else 1.0)
     per = mult / 1_000_000
     parts = {
         "input": uncached * base_in * per,
@@ -153,14 +221,38 @@ def price_usage(
         "web_search": web_searches * WEB_SEARCH_USD,
     }
     if batch_in is not None and batch_out is not None:
-        parts["input"] = uncached * batch_in * region / 1_000_000
-        parts["output"] = output * batch_out * region / 1_000_000
+        parts["input"] = uncached * batch_in * regional_mult / 1_000_000
+        parts["output"] = output * batch_out * regional_mult / 1_000_000
     parts["total"] = sum(parts.values())
     return parts
 
 
-def unit_rates(model: ModelPrice, settings: Settings) -> dict[str, float]:
+def unit_rates(model: ModelPrice, settings: Settings) -> dict[str, float | None]:
     """Effective USD per MTok for each token category under ``settings``."""
+
+    if settings.platform in {"openai", "bedrock"}:
+        rates = provider_rates(
+            model,
+            settings.platform,
+            settings.endpoint,
+            settings.region,
+            batch=settings.batch,
+            fast=settings.fast,
+        )
+        if model.provider == "openai":
+            return {
+                "input": rates.input,
+                "cache-write": rates.cache_write,
+                "cache-read": rates.cache_read,
+                "output": rates.output,
+            }
+        return {
+            "input": rates.input,
+            "5m-write": rates.write_5m,
+            "1h-write": rates.write_1h,
+            "cache-read": rates.cache_read,
+            "output": rates.output,
+        }
 
     def rate(**tokens: int) -> float:
         return price_usage(
@@ -170,6 +262,7 @@ def unit_rates(model: ModelPrice, settings: Settings) -> dict[str, float]:
             batch=settings.batch,
             platform=settings.platform,
             endpoint=settings.endpoint,
+            region=settings.region,
             **tokens,
         )["total"]
 
@@ -253,6 +346,7 @@ def simulate(
     if errors:
         raise ValueError("; ".join(errors))
     model = settings.model
+    policy = cache_policy(model, settings.platform)
     ttl = TTL_SECONDS[settings.ttl]
     cache: dict[str, _Entry] = {}
     history: list[Segment] = []
@@ -264,15 +358,28 @@ def simulate(
             settings.endpoint,
             batch=settings.batch,
             web_searches=sum(r.web_searches for r in requests),
+            region=settings.region,
         )[1]
     )
     prev_end: float | None = None
     prev_start: float | None = None
+    if model.provider == "openai" and settings.caching != "none":
+        warnings.append(
+            "OpenAI cache reuse is estimated from matching message boundaries and the "
+            "minimum 30m lifetime; routing, hidden context, and lookback limits can change hits."
+        )
+    if model.provider == "openai" and any(r.thinking_tokens for r in requests):
+        warnings.append(
+            "Reasoning tokens are billed as output and excluded from replayed visible history; "
+            "use recorded usage for server-managed or encrypted reasoning context."
+        )
 
     for index, req in enumerate(sorted(requests, key=lambda r: r.start)):
         if req.fresh_conversation:
             history = []
-        if not model.keeps_prior_thinking and not req.tool_result_only and req.new_input:
+        if model.provider == "openai" or (
+            not model.keeps_prior_thinking and not req.tool_result_only and req.new_input
+        ):
             history = [segment for segment in history if segment.kind != "thinking"]
         if cold_cache:
             cache.clear()
@@ -324,7 +431,7 @@ def simulate(
 
         write_end = read
         for b in sorted(set(breakpoints)):
-            if cum[b] > read and cum[b] >= model.min_cacheable:
+            if cum[b] > read and cum[b] >= policy.min_cacheable:
                 cache[keys[b]] = _Entry(cum[b], req.start + ttl, req.start)
                 write_end = max(write_end, cum[b])
         write = write_end - read
@@ -335,8 +442,8 @@ def simulate(
         elif stale_info is not None:
             lost, idle = stale_info
             event = f"EXPIRED: {lost:,} tok re-written (idle {_fmt_secs(idle)} > {settings.ttl})"
-        elif read == 0 and write == 0 and total < model.min_cacheable:
-            event = f"below min cacheable ({model.min_cacheable:,})"
+        elif read == 0 and write == 0 and total < policy.min_cacheable:
+            event = f"below min cacheable ({policy.min_cacheable:,})"
         elif read == 0:
             event = "cold write"
         else:
@@ -361,6 +468,8 @@ def simulate(
             batch=settings.batch,
             platform=settings.platform,
             endpoint=settings.endpoint,
+            region=settings.region,
+            write=write if settings.ttl == "30m" else 0,
         )
         rows.append(
             RequestResult(
@@ -413,19 +522,30 @@ def policy_comparisons(
     prefix: list[Segment], requests: list[Request], settings: Settings
 ) -> dict[str, PolicyComparison]:
     """Alternative totals with their assumptions and cache-miss comparisons."""
-    variants = {
-        "no caching": replace(settings, caching="none"),
-        "5m TTL": replace(
-            settings, ttl="5m", caching=settings.caching if settings.caching != "none" else "auto"
-        ),
-        "1h TTL": replace(
-            settings, ttl="1h", caching=settings.caching if settings.caching != "none" else "auto"
-        ),
-    }
+    variants = {"no caching": replace(settings, caching="none")}
+    policy = cache_policy(settings.model, settings.platform)
+    if policy.simulated:
+        for ttl in policy.ttls:
+            variants[f"{ttl} TTL"] = replace(
+                settings,
+                ttl=ttl,
+                caching=settings.caching if settings.caching != "none" else "auto",
+            )
     if not settings.batch and not settings.fast:
-        variants["batch (50% off)"] = replace(settings, batch=True)
+        batch_label = (
+            "batch (published rates)"
+            if settings.platform in {"openai", "bedrock"}
+            else "batch (50% off)"
+        )
+        variants[batch_label] = replace(
+            settings,
+            batch=True,
+            caching="none" if settings.platform == "bedrock" else settings.caching,
+        )
     comparisons = {}
     for name, variant in variants.items():
+        if variant.validate():
+            continue
         result = simulate(prefix, requests, variant)
         cold_total = None
         if variant.batch and variant.caching != "none":

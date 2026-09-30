@@ -14,12 +14,17 @@ from prompt_cost.sim import price_usage
 from prompt_cost.transcript import TranscriptResult, load_transcript
 
 
-def _line(usage: dict[str, Any], model: str = "claude-opus-5", mid: str = "m1") -> str:
+def _line(
+    usage: dict[str, Any],
+    model: str = "claude-opus-5",
+    mid: str = "m1",
+    **message_metadata: Any,
+) -> str:
     return json.dumps(
         {
             "type": "assistant",
             "timestamp": "2026-09-01T10:00:00Z",
-            "message": {"id": mid, "model": model, "usage": usage},
+            "message": {"id": mid, "model": model, "usage": usage, **message_metadata},
         }
     )
 
@@ -321,3 +326,301 @@ def test_result_zero_usage_unknown_model_does_not_mark_bill_incomplete(tmp_path:
     final = {"type": "result", "modelUsage": {"future-model": {"outputTokens": 0}}}
     result = _load(tmp_path, json.dumps(final))
     assert result.complete and result.skipped == {}
+
+
+@pytest.mark.parametrize("category", ["bio", "frontier_llm", "reasoning_extraction"])
+def test_zero_output_billed_refusal_keeps_its_input_cost(tmp_path: Path, category: str) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {"input_tokens": 1000, "cache_read_input_tokens": 2000, "output_tokens": 0},
+            stop_reason="refusal",
+            stop_details={"type": "refusal", "category": category},
+        ),
+    )
+    assert result.complete
+    assert result.total("total") == pytest.approx((1000 * 5 + 2000 * 0.5) / 1e6)
+
+
+@pytest.mark.parametrize("category", ["cyber", "general_harms", None])
+def test_zero_output_free_refusal_does_not_charge_reported_input(
+    tmp_path: Path, category: str | None
+) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {"input_tokens": 1000, "output_tokens": 0},
+            stop_reason="refusal",
+            stop_details={"type": "refusal", "category": category},
+        ),
+    )
+    assert result.complete
+    assert result.total("total") == 0
+    assert result.rows == []
+
+
+def test_missing_refusal_category_marks_transcript_incomplete(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line({"input_tokens": 1000, "output_tokens": 0}, stop_reason="refusal"),
+    )
+    assert not result.complete
+    assert result.skipped == {"claude-opus-5": 1}
+    assert result.total("total") == 0
+    assert any("refusal category is missing" in warning for warning in result.warnings)
+
+
+def test_zero_output_fallback_attempt_with_missing_category_is_not_assumed_free(
+    tmp_path: Path,
+) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "input_tokens": 400,
+                "output_tokens": 100,
+                "iterations": [
+                    {"model": "claude-fable-5", "input_tokens": 1000, "output_tokens": 0},
+                    {"model": "claude-opus-5", "input_tokens": 400, "output_tokens": 100},
+                ],
+            }
+        ),
+    )
+    assert not result.complete
+    assert not result.rows[0].complete
+    assert result.skipped == {"claude-fable-5": 1}
+    assert result.total("total") == pytest.approx((400 * 5 + 100 * 25) / 1e6)
+
+
+def test_zero_output_server_tool_iteration_remains_billable(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "input_tokens": 400,
+                "output_tokens": 100,
+                "iterations": [
+                    {"model": "claude-opus-5", "input_tokens": 1000, "output_tokens": 0},
+                    {"model": "claude-opus-5", "input_tokens": 400, "output_tokens": 100},
+                ],
+            }
+        ),
+    )
+    assert result.complete
+    assert [attempt.uncached for attempt in result.rows[0].attempts] == [1000, 400]
+    assert result.total("total") == pytest.approx((1400 * 5 + 100 * 25) / 1e6)
+
+
+def test_zero_output_loop_before_midstream_fallback_is_billable(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "iterations": [
+                    {"model": "claude-fable-5", "input_tokens": 1000, "output_tokens": 0},
+                    {"model": "claude-fable-5", "input_tokens": 1400, "output_tokens": 100},
+                    {"model": "claude-opus-5", "input_tokens": 500, "output_tokens": 200},
+                ]
+            }
+        ),
+    )
+    assert result.complete
+    assert [attempt.uncached for attempt in result.rows[0].attempts] == [1000, 1400, 500]
+    assert result.total("total") == pytest.approx(
+        (2400 * 10 + 100 * 50 + 500 * 5 + 200 * 25) / 1e6
+    )
+    assert not any("only the streamed output" in warning for warning in result.warnings)
+
+
+def test_refusal_metadata_survives_partial_stream_usage_snapshot(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {"input_tokens": 1000, "output_tokens": 0},
+            stop_reason="refusal",
+            stop_details={"type": "refusal", "category": "cyber"},
+        ),
+        _line({"cache_read_input_tokens": 1000, "output_tokens": 0}),
+    )
+    assert result.complete
+    assert result.total("total") == 0
+
+
+def test_typed_iteration_missing_counter_never_inherits_aggregate_input(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "input_tokens": 1400,
+                "output_tokens": 100,
+                "iterations": [
+                    {
+                        "type": "message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 1000,
+                        "output_tokens": 0,
+                    },
+                    {"type": "message", "model": "claude-opus-5", "output_tokens": 100},
+                ],
+            }
+        ),
+    )
+    assert not result.complete
+    assert result.rows[0].uncached == 1000
+    assert result.total("total") == pytest.approx(1000 * 5 / 1e6)
+    assert any("aggregate top-level counters" in warning for warning in result.warnings)
+
+
+def test_zero_output_advisor_iteration_is_not_a_refusal(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "iterations": [
+                    {
+                        "type": "advisor_compaction",
+                        "model": "claude-sonnet-5",
+                        "input_tokens": 1000,
+                        "output_tokens": 0,
+                    },
+                    {
+                        "type": "message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    },
+                ]
+            }
+        ),
+    )
+    assert result.complete
+    assert result.total("total") == pytest.approx((1000 * 2 + 400 * 5 + 100 * 25) / 1e6)
+
+
+def test_typed_loop_tool_total_is_charged_once(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "input_tokens": 1400,
+                "output_tokens": 300,
+                "server_tool_use": {"web_search_requests": 3},
+                "iterations": [
+                    {
+                        "type": "message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 1000,
+                        "output_tokens": 200,
+                        "server_tool_use": {"web_search_requests": 1},
+                    },
+                    {
+                        "type": "message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    },
+                ],
+            }
+        ),
+    )
+    assert result.complete
+    assert result.rows[0].web_searches == 3
+    assert result.total("web_search") == pytest.approx(0.03)
+
+
+def test_ordinary_loop_inherits_request_speed_and_geo(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "speed": "fast",
+                "inference_geo": "us",
+                "iterations": [
+                    {
+                        "type": "message",
+                        "model": "claude-opus-4-8",
+                        "input_tokens": 1000,
+                        "output_tokens": 10,
+                    },
+                    {
+                        "type": "message",
+                        "model": "claude-opus-4-8",
+                        "input_tokens": 1000,
+                        "output_tokens": 10,
+                    },
+                ],
+            },
+            "claude-opus-4-8",
+        ),
+    )
+    assert result.complete
+    assert [(attempt.fast, attempt.geo_us) for attempt in result.rows[0].attempts] == [
+        (True, True),
+        (True, True),
+    ]
+    assert result.total("total") == pytest.approx(2 * (1000 * 10 + 10 * 50) * 1.1 / 1e6)
+
+
+def test_fallback_missing_earlier_speed_marks_coverage_incomplete(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "speed": "fast",
+                "iterations": [
+                    {
+                        "type": "message",
+                        "model": "claude-opus-4-8",
+                        "input_tokens": 1000,
+                        "output_tokens": 10,
+                    },
+                    {
+                        "type": "fallback_message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    },
+                ],
+            }
+        ),
+    )
+    assert not result.complete
+    assert not result.rows[0].complete
+    assert result.skipped == {"claude-opus-4-8": 1}
+    assert result.total("total") == pytest.approx((400 * 10 + 100 * 50) / 1e6)
+    assert any("does not report its speed" in warning for warning in result.warnings)
+
+
+def test_fallback_iteration_speed_overrides_final_speed(tmp_path: Path) -> None:
+    result = _load(
+        tmp_path,
+        _line(
+            {
+                "speed": "fast",
+                "inference_geo": "us",
+                "iterations": [
+                    {
+                        "type": "message",
+                        "model": "claude-opus-4-8",
+                        "input_tokens": 1000,
+                        "output_tokens": 10,
+                        "speed": "standard",
+                    },
+                    {
+                        "type": "fallback_message",
+                        "model": "claude-opus-5",
+                        "input_tokens": 400,
+                        "output_tokens": 100,
+                    },
+                ],
+            }
+        ),
+    )
+    assert result.complete
+    assert [(attempt.fast, attempt.geo_us) for attempt in result.rows[0].attempts] == [
+        (False, True),
+        (True, True),
+    ]
+    assert result.total("total") == pytest.approx(
+        ((1000 * 5 + 10 * 25) + (400 * 10 + 100 * 50)) * 1.1 / 1e6
+    )

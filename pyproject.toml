@@ -1,7 +1,7 @@
 [project]
 name = "prompt-cost-calculator"
 version = "0.1.0"
-description = "Claude usage pricing and prompt-cache cost estimates on the Claude API or Vertex AI"
+description = "Token usage pricing and prompt-cache cost estimates for Anthropic, OpenAI, Vertex AI, and Bedrock"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

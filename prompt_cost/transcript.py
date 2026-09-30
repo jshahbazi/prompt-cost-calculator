@@ -27,7 +27,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .pricing import TTL_SECONDS, ModelPrice, platform_problems, resolve_model
+from .pricing import (
+    ANTHROPIC_BILLED_REFUSAL_CATEGORIES,
+    TTL_SECONDS,
+    ModelPrice,
+    platform_problems,
+    resolve_model,
+)
 from .sim import price_usage
 
 PROJECTS_DIR = Path.home() / ".claude" / "projects"
@@ -56,6 +62,7 @@ class UsageAttempt:
     cost: dict[str, float]
     platform: str = "anthropic"
     endpoint: str = "global"
+    region: str = "us-east-1"
 
     @property
     def total_input(self) -> int:
@@ -86,6 +93,7 @@ class UsageRow:
     endpoint: str = "global"
     attempts: list[UsageAttempt] = field(default_factory=list)
     complete: bool = True
+    region: str = "us-east-1"
 
     @property
     def total_input(self) -> int:
@@ -119,6 +127,7 @@ class TranscriptResult:
     warnings: list[str] = field(default_factory=list)
     platform: str = "anthropic"
     endpoint: str = "global"
+    region: str = "us-east-1"
     # Rows priced from the result record's totals; recorded requests stay in ``rows``.
     reconciliation: list[UsageRow] = field(default_factory=list)
     reported: ReportedTotals | None = None
@@ -157,6 +166,7 @@ class TranscriptResult:
                     batch=a.batch,
                     platform=a.platform,
                     endpoint=a.endpoint,
+                    region=a.region,
                 )["total"]
         return total
 
@@ -264,7 +274,7 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
 def _read_stream(
     records: list[dict[str, Any]], stream: str, result: TranscriptResult
 ) -> list[UsageRow]:
-    by_id: dict[str, tuple[float, dict[str, Any], str, bool]] = {}
+    by_id: dict[str, tuple[float, dict[str, Any], str, bool, dict[str, Any]]] = {}
     for d in records:
         if d.get("type") != "assistant":
             continue
@@ -275,14 +285,16 @@ def _read_stream(
         mid: Any = msg.get("id") or d.get("requestId") or d.get("uuid")
         ts = _ts(d["timestamp"]) if d.get("timestamp") else 0.0
         side = bool(d.get("isSidechain")) and stream == "main"
+        stop_metadata = {key: msg[key] for key in ("stop_reason", "stop_details") if key in msg}
         prev = by_id.get(mid)
         if prev is None:
-            by_id[mid] = (ts, usage, msg.get("model", ""), side)
+            by_id[mid] = (ts, usage, msg.get("model", ""), side, stop_metadata)
         else:
             # Usage counters are cumulative. A partial later snapshot can omit
             # cache TTLs or iterations even when it has a larger output count.
             next_model = msg.get("model") or prev[2]
             previous_usage = prev[1]
+            previous_stop_metadata = prev[4]
             if _model_key(next_model) != _model_key(prev[2]):
                 # Top-level usage belongs to the currently reported model,
                 # not to the earlier fallback attempt. Keep only the explicit
@@ -292,6 +304,7 @@ def _read_stream(
                     for attempt in previous_usage.get("iterations") or []
                 ]
                 previous_usage = {"iterations": previous_attempts}
+                previous_stop_metadata = {}
                 if (
                     previous_attempts
                     and not usage.get("iterations")
@@ -308,10 +321,11 @@ def _read_stream(
                 _merge_usage(previous_usage, usage),
                 next_model,
                 prev[3],
+                {**previous_stop_metadata, **stop_metadata},
             )
 
     rows = []
-    for mid, (ts, u, model_id, side) in by_id.items():
+    for mid, (ts, u, model_id, side, stop_metadata) in by_id.items():
         try:
             row_model = resolve_model(model_id).model_id
         except KeyError:
@@ -340,8 +354,10 @@ def _read_stream(
             },
             platform=result.platform,
             endpoint=result.endpoint,
+            region=result.region,
         )
-        for attempt_model_id, a in _billed_attempts(u, model_id, mid, result):
+        previously_skipped = sum(result.skipped.values())
+        for attempt_model_id, a in _billed_attempts(u, model_id, mid, result, stop_metadata):
             try:
                 am = resolve_model(attempt_model_id)
             except KeyError:
@@ -350,6 +366,15 @@ def _read_stream(
                     result.skipped[key] = result.skipped.get(key, 0) + 1
                     result.warnings.append(f"{mid}: billable attempt on unpriced model {key}")
                     row.complete = False
+                continue
+            if am.provider != "anthropic":
+                if _has_billable_usage(a):
+                    result.skipped[am.model_id] = result.skipped.get(am.model_id, 0) + 1
+                    row.complete = False
+                    result.warnings.append(
+                        f"{mid}: transcript expects Claude usage; "
+                        f"use the usage command for {am.name}"
+                    )
                 continue
             attempt_fast = a.get("speed", "fast" if fast else "standard") == "fast"
             attempt_geo_us = a.get("inference_geo", "us" if geo_us else "global") == "us"
@@ -361,6 +386,7 @@ def _read_stream(
                 result.endpoint,
                 batch=attempt_batch,
                 web_searches=searches,
+                region=result.region,
             )
             result.warnings.extend(f"{mid}: {note}" for note in errors + notes)
             if errors:
@@ -390,21 +416,30 @@ def _read_stream(
                 cost={},
                 platform=result.platform,
                 endpoint=result.endpoint,
+                region=result.region,
             )
-            attempt.cost = price_usage(
-                am,
-                uncached=attempt.uncached,
-                write_5m=attempt.write_5m,
-                write_1h=attempt.write_1h,
-                read=attempt.read,
-                output=attempt.output,
-                web_searches=attempt.web_searches,
-                fast=attempt.fast,
-                geo_us=attempt.geo_us,
-                batch=attempt.batch,
-                platform=attempt.platform,
-                endpoint=attempt.endpoint,
-            )
+            try:
+                attempt.cost = price_usage(
+                    am,
+                    uncached=attempt.uncached,
+                    write_5m=attempt.write_5m,
+                    write_1h=attempt.write_1h,
+                    read=attempt.read,
+                    output=attempt.output,
+                    web_searches=attempt.web_searches,
+                    fast=attempt.fast,
+                    geo_us=attempt.geo_us,
+                    batch=attempt.batch,
+                    platform=attempt.platform,
+                    endpoint=attempt.endpoint,
+                    region=attempt.region,
+                )
+            except ValueError as exc:
+                if _has_billable_usage(a):
+                    result.skipped[am.model_id] = result.skipped.get(am.model_id, 0) + 1
+                    row.complete = False
+                    result.warnings.append(f"{mid}: {exc}")
+                continue
             row.attempts.append(attempt)
             row.cost = {k: row.cost[k] + attempt.cost[k] for k in row.cost}
             for attr in (
@@ -424,6 +459,7 @@ def _read_stream(
                     "on this model carried a >200k premium that the current pricing page no "
                     "longer lists, so this attempt may be under-priced"
                 )
+        row.complete = row.complete and sum(result.skipped.values()) == previously_skipped
         if row.attempts:
             if len(row.attempts) == 1 and row.complete:
                 attempt = row.attempts[0]
@@ -437,35 +473,148 @@ def _read_stream(
 
 
 def _billed_attempts(
-    u: dict[str, Any], model_id: str, mid: str, result: TranscriptResult
+    u: dict[str, Any],
+    model_id: str,
+    mid: str,
+    result: TranscriptResult,
+    stop_metadata: dict[str, Any] | None = None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """(model, usage) for each billed attempt behind one message.
 
-    With a server-side refusal fallback, ``usage.iterations`` is the per-attempt
-    source of truth and top-level usage covers only the final attempt. An
-    attempt declined before any output is reported but not billed; a
-    mid-stream decline bills what it streamed.
+    Iterations cover model fallbacks and ordinary server-tool loops. Output-
+    producing attempts bill input and output. Pre-output refusals bill only
+    the published categories; missing refusal metadata makes coverage partial.
     """
-    its = u.get("iterations") or []
-    if not its:
-        return [(model_id, u)]
-    billed = []
+    its = u.get("iterations") or [u]
+    legacy_final_counters = (
+        all("type" not in it for it in its)
+        and (
+            len(its) == 1
+            or len({_model_key(it.get("model") or model_id) for it in its}) > 1
+        )
+    )
+    attempts: list[tuple[str, dict[str, Any]]] = []
     for i, it in enumerate(its):
         final = i == len(its) - 1
-        if not final and not it.get("output_tokens"):
-            continue
-        if not final:
-            result.warnings.append(
-                f"{mid}: {it.get('model', model_id)} declined mid-stream before a fallback; "
-                "its attempt is priced as reported (docs confirm only the streamed output "
-                "is billed, so input for this attempt may be over-counted)"
-            )
         # Iterations are authoritative even with one entry. The top-level
         # final-attempt fields may fill omitted fields, but must not be added
         # to counters already present on the iteration.
-        usage = {k: v for k, v in u.items() if k != "iterations"} if final else {}
+        usage = (
+            {
+                k: v
+                for k, v in u.items()
+                if k != "iterations"
+                and (legacy_final_counters or k in {"speed", "inference_geo", "service_tier"})
+            }
+            if final
+            else {}
+        )
         usage.update(it)
-        billed.append((it.get("model") or model_id, usage))
+        if final:
+            usage = {**(stop_metadata or {}), **usage}
+            # Server-tool totals are published outside the iteration token
+            # counters. Preserve them once without repeating earlier loop use.
+            tools = u.get("server_tool_use")
+            if "server_tool_use" not in usage and isinstance(tools, dict):
+                fallback = any(entry.get("type") == "fallback_message" for entry in its)
+                usage["server_tool_use"] = {
+                    name: (
+                        int(count or 0)
+                        if fallback
+                        else max(
+                            0,
+                            int(count or 0)
+                            - sum(
+                                int((entry.get("server_tool_use") or {}).get(name) or 0)
+                                for entry in its[:-1]
+                            ),
+                        )
+                    )
+                    for name, count in tools.items()
+                }
+        missing_counters = {"input_tokens", "output_tokens"} - usage.keys()
+        if not legacy_final_counters and missing_counters:
+            key = _model_key(it.get("model") or model_id) or "<none>"
+            result.skipped[key] = result.skipped.get(key, 0) + 1
+            result.warnings.append(
+                f"{mid}: {key} iteration is missing {', '.join(sorted(missing_counters))}; "
+                "aggregate top-level counters cannot supply an individual iteration"
+            )
+            continue
+        attempts.append((it.get("model") or model_id, usage))
+
+    if not attempts:
+        return []
+
+    # Zero-output tool-loop iterations remain billed if their model group
+    # produced output. Only a wholly declined earlier model group is ambiguous.
+    output_groups: dict[int, bool] = {}
+    group_indices: list[int] = []
+    group = -1
+    previous_model = None
+    for attempt_model_id, usage in attempts:
+        key = _model_key(attempt_model_id)
+        if key != previous_model:
+            group += 1
+        previous_model = key
+        group_indices.append(group)
+        output_groups[group] = output_groups.get(group, False) or bool(usage.get("output_tokens"))
+
+    billed: list[tuple[str, dict[str, Any]]] = []
+    final_model = _model_key(its[-1].get("model") or model_id)
+
+    def retain(attempt_model_id: str, usage: dict[str, Any]) -> None:
+        # Fallback entries can override speed. The terminal usage.speed cannot
+        # establish the speed of an earlier fast-capable model.
+        earlier_model = (
+            _model_key(attempt_model_id) != final_model
+            and usage.get("type") in {None, "message", "fallback_message"}
+        )
+        if earlier_model and usage.get("speed") is None:
+            try:
+                model = resolve_model(attempt_model_id)
+            except KeyError:
+                pass  # The normal unpriced-model path handles this attempt.
+            else:
+                if result.platform == "anthropic" and model.fast_input is not None:
+                    key = model.model_id
+                    result.skipped[key] = result.skipped.get(key, 0) + 1
+                    result.warnings.append(
+                        f"{mid}: {key} fallback attempt does not report its speed; "
+                        "the final attempt's speed cannot price this earlier attempt"
+                    )
+                    return
+        billed.append((attempt_model_id, usage))
+
+    for i, (attempt_model_id, usage) in enumerate(attempts):
+        if usage.get("output_tokens"):
+            retain(attempt_model_id, usage)
+            continue
+        raw_details = usage.get("stop_details")
+        details = raw_details if isinstance(raw_details, dict) else {}
+        refused = usage.get("stop_reason") == "refusal" or details.get("type") == "refusal"
+        category_present = "category" in details and (
+            isinstance(details["category"], str) or details["category"] is None
+        )
+        earlier_decline = (
+            usage.get("type") in {None, "message", "fallback_message"}
+            and _model_key(attempt_model_id) != final_model
+            and not output_groups[group_indices[i]]
+        )
+        if refused or earlier_decline:
+            if category_present:
+                if details["category"] in ANTHROPIC_BILLED_REFUSAL_CATEGORIES:
+                    retain(attempt_model_id, usage)
+                continue
+            if _has_billable_usage(usage):
+                key = _model_key(attempt_model_id) or "<none>"
+                result.skipped[key] = result.skipped.get(key, 0) + 1
+                result.warnings.append(
+                    f"{mid}: {key} refused before output but its refusal category is missing; "
+                    "this attempt cannot be classified as billed or free and is excluded"
+                )
+            continue
+        retain(attempt_model_id, usage)
     return billed
 
 
@@ -503,6 +652,7 @@ def _annotate_cache(rows: list[UsageRow]) -> None:
                         batch=row.batch,
                         platform=row.platform,
                         endpoint=row.endpoint,
+                        region=row.region,
                         **tokens,
                     )["total"]
 
@@ -571,6 +721,11 @@ def _reconcile(result: TranscriptResult, final: dict[str, Any]) -> None:
             if any(int(mu.get(name) or 0) > 0 for name in _MODEL_USAGE_FIELDS):
                 result.skipped.setdefault(key, 1)
             continue
+        if model.provider != "anthropic":
+            result.warnings.append(f"result record: use usage to price {model.name}")
+            if any(int(mu.get(name) or 0) > 0 for name in _MODEL_USAGE_FIELDS):
+                result.skipped.setdefault(key, 1)
+            continue
         tally = totals.setdefault(model.model_id, (model, Counter()))[1]
         for name in _MODEL_USAGE_FIELDS:
             tally[name] += int(mu.get(name) or 0)
@@ -614,10 +769,34 @@ def _reconcile(result: TranscriptResult, final: dict[str, Any]) -> None:
         if not (uncached or write_5m or read or output or searches):
             continue
         errors, notes = platform_problems(
-            model, result.platform, result.endpoint, batch=batch, web_searches=searches
+            model,
+            result.platform,
+            result.endpoint,
+            batch=batch,
+            web_searches=searches,
+            region=result.region,
         )
         result.warnings.extend(errors + notes)
         if errors:
+            result.skipped.setdefault(model_id, 1)
+            continue
+        try:
+            cost_parts = price_usage(
+                model,
+                uncached=uncached,
+                write_5m=write_5m,
+                read=read,
+                output=output,
+                web_searches=searches,
+                fast=fast and model.fast_input is not None,
+                geo_us=geo_us,
+                batch=batch,
+                platform=result.platform,
+                endpoint=result.endpoint,
+                region=result.region,
+            )
+        except ValueError as exc:
+            result.warnings.append(f"{model_id}: result record: {exc}")
             result.skipped.setdefault(model_id, 1)
             continue
         result.reconciliation.append(
@@ -636,21 +815,10 @@ def _reconcile(result: TranscriptResult, final: dict[str, Any]) -> None:
                 fast=fast,
                 geo_us=geo_us,
                 batch=batch,
-                cost=price_usage(
-                    model,
-                    uncached=uncached,
-                    write_5m=write_5m,
-                    read=read,
-                    output=output,
-                    web_searches=searches,
-                    fast=fast and model.fast_input is not None,
-                    geo_us=geo_us,
-                    batch=batch,
-                    platform=result.platform,
-                    endpoint=result.endpoint,
-                ),
+                cost=cost_parts,
                 platform=result.platform,
                 endpoint=result.endpoint,
+                region=result.region,
             )
         )
 
@@ -677,10 +845,13 @@ def load_transcript(
     include_subagents: bool = True,
     platform: str = "anthropic",
     endpoint: str = "global",
+    region: str = "us-east-1",
 ) -> TranscriptResult:
     """Price a session. Transcripts do not record which platform served them,
     so ``platform``/``endpoint`` say whose price list to apply."""
-    result = TranscriptResult(files=[path], rows=[], platform=platform, endpoint=endpoint)
+    result = TranscriptResult(
+        files=[path], rows=[], platform=platform, endpoint=endpoint, region=region
+    )
     records = _read_records(path)
     result.rows += _read_stream(records, "main", result)
     sub_dir = path.with_suffix("") / "subagents"
