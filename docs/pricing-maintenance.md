@@ -144,10 +144,11 @@ be represented safely, extend validation or disable the unsupported estimation p
 
 The Claude path derives cache writes and reads from input prices and shared multipliers. A new
 exception may need a per-model field or explicit rate representation. Updating a shared multiplier
-affects every model using it; check the full affected catalog. In the current code, Claude write
-costs in `sim.price_usage()` also contain literal `1.25` and `2.0` factors. Updating only
-`CACHE_WRITE_MULT` changes displayed/model-helper rates without updating those billed costs.
-Audit both implementations and verify displayed and charged rates agree.
+affects every model using it; check the full affected catalog. `ModelPrice.cache_write()` uses
+`CACHE_WRITE_MULT`, while current CLI/report/billing paths compute Claude and Vertex writes through
+literal `1.25` and `2.0` factors in `sim.price_usage()`. Updating only `CACHE_WRITE_MULT` therefore
+leaves displayed and billed rates unchanged. Update both paths or consolidate the factors, then
+verify model-helper, displayed, and charged rates agree.
 
 Claude web-search fees are separate from token charges and do not receive token discounts or
 residency/Fast multipliers. Preserve that distinction when updating ancillary fees.
@@ -171,12 +172,22 @@ the order **input, cached input, cache write, output**, while `ProviderRates` fi
 output, cache read, cache write**. Check the order when transcribing cells.
 
 Keep explicit tier cells, including provider rounding. A universal Batch or Fast multiplier cannot
-represent every existing model. A missing supported tier should remain an error.
+represent every existing model. A tier without a verified table entry must remain an error.
 
-`None` means a billing dimension is unavailable in the audited price book. Audit evidence must
-distinguish an unsupported capability from an unknown/unpublished rate. Both must remain `None`
-through scaling and reject positive usage in that category. A numeric zero means a published free
-rate. An unknown rate must not become zero or a guessed family rate.
+Long-context selection currently requires membership in `_OPENAI_STANDARD_LONG`, even for Batch
+or Fast requests. Adding only a Batch/Fast long row leaves it unused; without a Standard long row,
+the resolver keeps short-context rates above the threshold. Check coherence among all long tables
+and the eligibility rule for every addition. Extend that rule if a provider publishes different
+context thresholds or tier-specific eligibility.
+
+For the optional cache fields in `ProviderRates`, `None` means the dimension is unavailable in the
+audited price book. Audit evidence must distinguish an unsupported capability from an
+unknown/unpublished rate. Both must remain `None` through scaling and reject positive usage in
+that category. The `input` and `output` fields require numeric rates; when either is unverified,
+omit or explicitly reject the affected model/tier/route instead of inserting `None`. A numeric
+zero means a published free rate. An unknown rate must not become zero or a guessed family rate.
+Claude/Vertex derived cache rates also need explicit validation or a representation change when
+a billing dimension is unavailable.
 
 `cache_policy()` currently infers modern OpenAI cache simulation from a non-`None` standard write
 rate, uses a 1,024-token minimum and a 30-minute TTL, and has Bedrock exceptions. Review this coupling
@@ -251,8 +262,8 @@ Preserve these behaviors when models, schemas, or billing rules change:
   attempt is free. Audit the documented billing categories and parser decisions together.
 - Preserve request-wide geography and service-tier metadata across iterations. An earlier
   fast-capable fallback model requires its own speed evidence; returned serving-model speed does
-  not establish that earlier rate. Conflicting metadata and selected flags must fail or remain
-  incomplete as appropriate.
+  not establish that earlier rate. The `usage` command rejects conflicting metadata and selected
+  flags. Audit transcript validation separately before assuming the same guarantee.
 - Missing cache counters/TTL details retain assumptions, warnings, and the applicable estimated
   status. Unknown billable transcript attempts retain incomplete coverage.
 - Claude Code result reconciliation adds only missing output/side-call usage per model and avoids
@@ -262,6 +273,12 @@ Preserve these behaviors when models, schemas, or billing rules change:
 
 Reports can cover all known usage and still carry a documented pricing assumption. Preserve the
 distinction between coverage and assumptions, and test each command's existing status contract.
+
+There is a current validation gap: transcript extraction can combine recorded `speed: fast` and
+`service_tier: batch` for Claude without marking coverage incomplete or warning, although this
+combination is rejected by `Settings.validate()` and the `usage` command. A pricing update must
+check the transcript path explicitly and address affected unsupported combinations; passing the
+simulation or recorded-usage checks does not establish transcript validation parity.
 
 ## 5. Validate independently
 
