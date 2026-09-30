@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from urllib.parse import urlparse
 
 import pytest
 
@@ -102,7 +103,9 @@ def test_openai_estimate_and_models_cli(capsys: pytest.CaptureFixture[str]) -> N
     assert result["settings"]["platform"] == "openai"
     assert result["settings"]["ttl"] == "30m"
     assert result["exact_tokens"] is False
-    assert "developers.openai.com" in result["pricing_source"]
+    source_url = urlparse(result["pricing_source"].split()[0])
+    assert source_url.scheme == "https"
+    assert source_url.hostname == "developers.openai.com"
     assert main(["models", "--platform", "openai"]) == 0
     assert "gpt-6.1-sol" in capsys.readouterr().out
 
