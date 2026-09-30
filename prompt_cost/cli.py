@@ -2,7 +2,7 @@
 
 estimate    one request built from files/flags (prompt, CLAUDE.md, tools, output, timing)
 session     a timed multi-request scenario file (YAML/JSON) with cache expiry
-transcript  exact cost of a real Claude Code session from its JSONL usage records
+transcript  exact cost of a real Claude Code session (JSONL or claude-execution-output.json)
 models      the price table
 """
 
@@ -271,7 +271,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("transcript", help="exact cost of a Claude Code session")
     t.add_argument(
-        "ref", nargs="?", default="latest", help="transcript path, session id, or 'latest'"
+        "ref",
+        nargs="?",
+        default="latest",
+        help=(
+            "transcript path (JSONL, or claude-code-action's claude-execution-output.json), "
+            "session id, or 'latest'"
+        ),
     )
     t.add_argument("--no-subagents", action="store_true")
     t.add_argument("--per-request", action="store_true", help="list every API request")

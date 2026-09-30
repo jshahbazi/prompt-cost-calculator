@@ -120,6 +120,28 @@ Transcripts that went through a server-side refusal fallback are priced per atte
 - An attempt declined mid-stream is billed as reported. The docs only confirm that its output is billed, so a
   warning says its input may be over-counted.
 
+## claude-code-action output
+
+`transcript` also accepts the `claude-execution-output.json` that claude-code-action saves: one JSON array of
+Claude Code stream-json messages rather than JSONL. Its assistant `usage` blocks are mid-stream snapshots
+(`stop_reason` is null and `output_tokens` is usually under 50 per message), so pricing them as recorded
+understates output badly. The file ends with a `result` record holding the session totals, and output is
+reconciled from it:
+
+- **Input stays as recorded.** Uncached input, 5m/1h cache writes and cache reads match the session totals, so
+  each request keeps them. `modelUsage` has no 5m/1h split, so it is not used to re-derive input.
+- **Output is topped up per model.** A model's `modelUsage.outputTokens` minus the output summed over its
+  requests is priced as one `reconciliation` row. Web searches and thinking tokens are topped up the same way.
+- **Side calls are added.** A model that appears only in `modelUsage` (a Haiku call, say) is priced from its
+  token counts as a `side-calls` row. Its cache writes are priced as 5m, since there is no split.
+- **Cross-check.** The report shows Claude Code's own `total_cost_usd` next to the calculator's total, and warns
+  that per-request output figures are snapshots. `--json` has both as `claude_code`, `warnings` and
+  `reconciliation`. Claude Code's total is Claude API list price, so compare it with `--platform anthropic`.
+
+The per-request rows, the most-expensive list and `--per-request` still show the snapshot output. On six real
+runs the total was 7–25% low before reconciliation and equalled `total_cost_usd` after. Local session files
+(`~/.claude/projects`) carry final usage and no `result` record, so they are priced as before.
+
 ## Not modeled
 
 - The few uncached tokens (typically 2) after the last cache breakpoint of each real request
