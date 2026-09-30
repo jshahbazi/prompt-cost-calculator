@@ -1,4 +1,4 @@
-"""prompt-cost: actual Claude API prompt costs, caching included.
+"""prompt-cost: actual Claude prompt costs on Claude API or Vertex AI, caching included.
 
 estimate    one request built from files/flags (prompt, CLAUDE.md, tools, output, timing)
 session     a timed multi-request scenario file (YAML/JSON) with cache expiry

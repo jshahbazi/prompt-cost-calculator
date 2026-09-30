@@ -16,7 +16,7 @@ Development: `uv run pytest`, `uv run ruff check .`, `uv run mypy`.
 
 | Command | Use it for | Accuracy |
 |---|---|---|
-| `transcript [path\|session-id\|latest]` | A real Claude Code session. Prices each request's recorded `usage` block. | Exact (API list price) |
+| `transcript [path\|session-id\|latest]` | A real Claude Code session. Prices each request's recorded `usage` block. | Exact tokens at the selected platform's list price |
 | `estimate` | One request built from its parts: prompt, AGENTS.md/CLAUDE.md, tools, other inputs, output, timing | Exact tokens with `--tokenizer vertex/api`, otherwise estimated |
 | `session scenario.yaml` | A timed multi-request conversation, simulating when cache entries expire | Same as `estimate` |
 | `models` | Print the price table (`--platform vertex --endpoint us` for Vertex) | — |
@@ -101,6 +101,10 @@ See `examples/coding_session.yaml`. Each request takes:
 
 A content source is literal text, `{file: path}`, `{tokens: N}`, `{image: "WxH"}`, or a list of these.
 
+The scenario-level `platform` defaults to `anthropic`. Set `platform: vertex` and choose a Vertex `endpoint`
+(`global`, `us`, `eu`, `us-east5`, `europe-west1`, `asia-southeast1`, or `asia-east1`) to use Google's prices.
+The example keeps `endpoint: global` so it can be switched without adding another scenario file.
+
 ## How the model was checked
 
 Tested against about 49k pairs of consecutive requests in real Claude Code transcripts:
@@ -128,4 +132,4 @@ Transcripts that went through a server-side refusal fallback are priced per atte
 - Sonnet 4.5 / Sonnet 4 first-party requests over 200K tokens made under the old 1M-context beta. That beta
   charged a premium the current pricing page no longer lists; the transcript report warns on such rows.
 
-Transcript costs are API list price. A Claude subscription doesn't bill per token.
+Transcript costs use the selected platform's list price. A Claude subscription doesn't bill per token.
