@@ -2,8 +2,8 @@
 
 CLI that prices recorded token usage or estimates request costs, including prompt caching, on the Claude API,
 Google Cloud Vertex AI, OpenAI API, and Amazon Bedrock. Prices are transcribed in `prompt_cost/pricing.py`
-with an as-of date for each source. Unsupported model, route, region, and pricing-tier combinations fail
-instead of falling back to another provider's prices.
+with an as-of date for each source. OpenAI and Bedrock reject unsupported model, route, region, and
+pricing-tier combinations. Vertex has documented warning-and-price exceptions described below.
 
 - Claude API: the [Anthropic pricing page](https://platform.claude.com/docs/en/about-claude/pricing)
 - Vertex AI: the
@@ -19,6 +19,9 @@ uv run prompt-cost <command> ...     # or: uv run python -m prompt_cost <command
 ```
 
 Development: `uv run pytest`, `uv run ruff check .`, `uv run mypy`.
+
+For future price changes and new models, follow the
+[agent pricing maintenance guide](docs/pricing-maintenance.md).
 
 | Command | Use it for | Accuracy |
 |---|---|---|
@@ -103,7 +106,7 @@ image token counts as `{tokens: N}` in a scenario. No OpenAI or Bedrock inferenc
 
 ## Claude API or Vertex AI
 
-Nothing in a request or transcript says which platform served it, so pass it on every command:
+For Claude API and Vertex pricing, select the serving platform explicitly:
 
 - `--platform anthropic` is the default (Claude API list prices).
 - `--platform vertex --endpoint <name>` uses Google's price list. The endpoint names are `global`, `us`, `eu`,
@@ -229,9 +232,10 @@ Tested against about 49k pairs of consecutive requests in real Claude Code trans
 
 Transcripts that went through a server-side refusal fallback are priced per attempt from `usage.iterations`:
 
-- An attempt declined before any output isn't billed.
-- An attempt declined mid-stream is billed as reported. The docs only confirm that its output is billed, so a
-  warning says its input may be over-counted.
+- A refusal before output uses the [documented category billing rules](https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback).
+  The `bio`, `frontier_llm`, and `reasoning_extraction` categories bill input tokens. Missing category
+  evidence makes transcript coverage incomplete.
+- An attempt that produces output is billed for its recorded input and output.
 
 ## claude-code-action output
 
