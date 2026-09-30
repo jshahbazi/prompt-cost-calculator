@@ -282,7 +282,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("transcript", help="price recorded Claude Code usage")
     t.add_argument(
-        "ref", nargs="?", default="latest", help="transcript path, session id, or 'latest'"
+        "ref",
+        nargs="?",
+        default="latest",
+        help=(
+            "transcript path (JSONL, or claude-code-action's claude-execution-output.json), "
+            "session id, or 'latest'"
+        ),
     )
     t.add_argument("--no-subagents", action="store_true")
     t.add_argument("--per-request", action="store_true", help="list every API request")

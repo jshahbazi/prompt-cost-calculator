@@ -1,6 +1,6 @@
 """Price recorded Claude Code usage at a selected list-rate snapshot.
 
-Every assistant message in a Claude Code transcript carries the API's own
+Every assistant message in a Claude Code transcript carries the provider's own
 ``usage`` block (uncached input, cache writes split by 5m/1h TTL, cache reads,
 output, thinking, server-tool counts, speed, inference_geo). Pricing those
 fields avoids token estimation. Unpriced billable attempts make coverage
@@ -10,11 +10,18 @@ The result is a list-price calculation, not a subscription invoice.
 A streamed message is written as several JSONL lines sharing one message id;
 they are collapsed to one request. Subagent transcripts live next to the
 session file under ``<session-id>/subagents/``.
+
+claude-code-action saves a session as ``claude-execution-output.json``: one JSON
+array of stream-json messages that ends in a ``result`` record. Its assistant
+``usage`` blocks are mid-stream snapshots -- input and cache fields are final but
+``output_tokens`` is not -- so output is reconciled to the ``result`` record's
+per-model totals (see ``_reconcile``).
 """
 
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +34,8 @@ PROJECTS_DIR = Path.home() / ".claude" / "projects"
 # Models whose 1M-context beta billed a premium above 200k input tokens; the
 # current pricing page only states that Claude 4.6+ has no such premium.
 LONG_CONTEXT_PREMIUM_MODELS = {"claude-sonnet-4-5", "claude-sonnet-4-0"}
+# Streams of the rows priced from a ``result`` record instead of recorded requests.
+RECONCILIATION_STREAMS = ("reconciliation", "side-calls")
 
 
 @dataclass
@@ -55,7 +64,7 @@ class UsageAttempt:
 
 @dataclass
 class UsageRow:
-    stream: str  # "main" or subagent name
+    stream: str  # "main", a subagent name, or one of RECONCILIATION_STREAMS
     message_id: str
     model: str
     timestamp: float
@@ -87,6 +96,20 @@ class UsageRow:
         """Also support callers constructing a legacy single-attempt row."""
         return [*self.attempts] if self.attempts else [self]
 
+    @property
+    def reconciled(self) -> bool:
+        """Priced from the result record's totals, not recorded as a request."""
+        return self.stream in RECONCILIATION_STREAMS
+
+
+@dataclass
+class ReportedTotals:
+    """What Claude Code's own ``result`` record says about the session."""
+
+    total_cost_usd: float | None
+    num_turns: int | None
+    duration_ms: int | None
+
 
 @dataclass
 class TranscriptResult:
@@ -96,6 +119,13 @@ class TranscriptResult:
     warnings: list[str] = field(default_factory=list)
     platform: str = "anthropic"
     endpoint: str = "global"
+    # Rows priced from the result record's totals; recorded requests stay in ``rows``.
+    reconciliation: list[UsageRow] = field(default_factory=list)
+    reported: ReportedTotals | None = None
+
+    @property
+    def priced_rows(self) -> list[UsageRow]:
+        return self.rows + self.reconciliation
 
     @property
     def complete(self) -> bool:
@@ -107,15 +137,15 @@ class TranscriptResult:
         return "complete" if self.complete else "incomplete"
 
     def total(self, key: str) -> float:
-        return sum(r.cost[key] for r in self.rows)
+        return sum(r.cost[key] for r in self.priced_rows)
 
     def tokens(self, attr: str) -> int:
-        return sum(getattr(r, attr) for r in self.rows)
+        return sum(getattr(r, attr) for r in self.priced_rows)
 
     def uncached_equivalent(self) -> float:
         """What the same requests would cost with no prompt caching."""
         total = 0.0
-        for r in self.rows:
+        for r in self.priced_rows:
             for a in r.priced_attempts:
                 total += price_usage(
                     resolve_model(a.model),
@@ -210,20 +240,39 @@ def _has_billable_usage(usage: dict[str, Any]) -> bool:
     )
 
 
-def _read_stream(path: Path, stream: str, result: TranscriptResult) -> list[UsageRow]:
-    by_id: dict[str, tuple[float, dict[str, Any], str, bool]] = {}
-    for line in path.read_text(errors="replace").splitlines():
+def _read_records(path: Path) -> list[dict[str, Any]]:
+    """Records of a JSONL file, or of a JSON array of messages (claude-execution-output.json)."""
+    text = path.read_text(errors="replace")
+    if text.lstrip().startswith("["):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            pass
+        else:
+            return [d for d in data if isinstance(d, dict)]
+    records: list[dict[str, Any]] = []
+    for line in text.splitlines():
         try:
             d = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if isinstance(d, dict):
+            records.append(d)
+    return records
+
+
+def _read_stream(
+    records: list[dict[str, Any]], stream: str, result: TranscriptResult
+) -> list[UsageRow]:
+    by_id: dict[str, tuple[float, dict[str, Any], str, bool]] = {}
+    for d in records:
         if d.get("type") != "assistant":
             continue
         msg = d.get("message") or {}
         usage = msg.get("usage")
         if not usage:
             continue
-        mid = msg.get("id") or d.get("requestId") or d.get("uuid")
+        mid: Any = msg.get("id") or d.get("requestId") or d.get("uuid")
         ts = _ts(d["timestamp"]) if d.get("timestamp") else 0.0
         side = bool(d.get("isSidechain")) and stream == "main"
         prev = by_id.get(mid)
@@ -471,6 +520,158 @@ def _annotate_cache(rows: list[UsageRow]) -> None:
         prev = r
 
 
+# Per-model counters in a result record's ``modelUsage`` that get priced.
+_MODEL_USAGE_FIELDS = (
+    "inputTokens",
+    "outputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "thinkingTokens",
+    "webSearchRequests",
+)
+
+
+def _reconcile(result: TranscriptResult, final: dict[str, Any]) -> None:
+    """Bring a stream-json session up to the totals in its ``result`` record.
+
+    The assistant ``usage`` blocks in these files are mid-stream snapshots:
+    input and cache fields are final, ``output_tokens`` is whatever had streamed
+    when the block was written. ``modelUsage`` has the real per-model totals,
+    side-call models included. Recorded requests keep their input as recorded
+    (``modelUsage`` has no 5m/1h cache-write split); each model's output
+    shortfall becomes one ``reconciliation`` row, and models that never appear
+    as assistant records are priced from their totals as ``side-calls``.
+    """
+    cost = final.get("total_cost_usd")
+    result.reported = ReportedTotals(
+        total_cost_usd=float(cost) if cost is not None else None,
+        num_turns=final.get("num_turns"),
+        duration_ms=final.get("duration_ms"),
+    )
+    model_usage = final.get("modelUsage") or {}
+    if not model_usage:
+        result.warnings.append(
+            "result record has no modelUsage: per-request output figures are mid-stream "
+            "snapshots and could not be reconciled"
+        )
+        return
+    usage = final.get("usage") or {}
+    fast = usage.get("speed") == "fast"
+    geo_us = usage.get("inference_geo") == "us"
+    batch = usage.get("service_tier") == "batch"
+
+    # modelUsage is keyed by Claude Code's spelling of the model (dated ids,
+    # "[1m]"); fold the spellings of one price entry together.
+    totals: dict[str, tuple[ModelPrice, Counter[str]]] = {}
+    for key, mu in model_usage.items():
+        try:
+            model = resolve_model(key)
+        except KeyError:
+            result.warnings.append(f"result record: modelUsage lists unpriced model {key}")
+            if any(int(mu.get(name) or 0) > 0 for name in _MODEL_USAGE_FIELDS):
+                result.skipped.setdefault(key, 1)
+            continue
+        tally = totals.setdefault(model.model_id, (model, Counter()))[1]
+        for name in _MODEL_USAGE_FIELDS:
+            tally[name] += int(mu.get(name) or 0)
+
+    recorded = behind = 0  # output tokens, over the models that have recorded requests
+    for model_id, (model, c) in totals.items():
+        mine = [
+            attempt
+            for row in result.rows
+            for attempt in row.priced_attempts
+            if attempt.model == model_id
+        ]
+        if mine:
+            # Recorded input is right; what streamed after each snapshot is missing.
+            uncached = write_5m = read = 0
+            recorded_out = sum(r.output for r in mine)
+            output = c["outputTokens"] - recorded_out
+            if output < 0:
+                result.warnings.append(
+                    f"{model_id}: recorded output ({recorded_out:,} tok) exceeds the result "
+                    f"record's ({c['outputTokens']:,}); left as recorded"
+                )
+                output = 0
+            recorded += recorded_out
+            behind += output
+            thinking = max(0, c["thinkingTokens"] - sum(r.thinking for r in mine))
+            searches = max(0, c["webSearchRequests"] - sum(r.web_searches for r in mine))
+            stream = "reconciliation"
+        else:
+            uncached = c["inputTokens"]
+            write_5m = c["cacheCreationInputTokens"]
+            read = c["cacheReadInputTokens"]
+            output = c["outputTokens"]
+            thinking = c["thinkingTokens"]
+            searches = c["webSearchRequests"]
+            stream = "side-calls"
+            if write_5m:
+                result.warnings.append(
+                    f"{model_id}: modelUsage has no 5m/1h split for cache writes; priced as 5m"
+                )
+        if not (uncached or write_5m or read or output or searches):
+            continue
+        errors, notes = platform_problems(
+            model, result.platform, result.endpoint, batch=batch, web_searches=searches
+        )
+        result.warnings.extend(errors + notes)
+        if errors:
+            result.skipped.setdefault(model_id, 1)
+            continue
+        result.reconciliation.append(
+            UsageRow(
+                stream=stream,
+                message_id=f"result:{model_id}",
+                model=model_id,
+                timestamp=0.0,
+                uncached=uncached,
+                write_5m=write_5m,
+                write_1h=0,
+                read=read,
+                output=output,
+                thinking=thinking,
+                web_searches=searches,
+                fast=fast,
+                geo_us=geo_us,
+                batch=batch,
+                cost=price_usage(
+                    model,
+                    uncached=uncached,
+                    write_5m=write_5m,
+                    read=read,
+                    output=output,
+                    web_searches=searches,
+                    fast=fast and model.fast_input is not None,
+                    geo_us=geo_us,
+                    batch=batch,
+                    platform=result.platform,
+                    endpoint=result.endpoint,
+                ),
+                platform=result.platform,
+                endpoint=result.endpoint,
+            )
+        )
+
+    if behind:
+        result.warnings.append(
+            "per-request output figures in this file are mid-stream snapshots (they add up to "
+            f"{recorded:,} output tokens; the result record has {recorded + behind:,}); the "
+            "difference is priced as a reconciliation row"
+        )
+    bases = {
+        str(mu["costBasis"])
+        for mu in model_usage.values()
+        if mu.get("costBasis") not in (None, "list")
+    }
+    if bases:
+        result.warnings.append(
+            f"result record costBasis is {', '.join(sorted(bases))}, not list price; "
+            "its total_cost_usd is not comparable"
+        )
+
+
 def load_transcript(
     path: Path,
     include_subagents: bool = True,
@@ -480,11 +681,16 @@ def load_transcript(
     """Price a session. Transcripts do not record which platform served them,
     so ``platform``/``endpoint`` say whose price list to apply."""
     result = TranscriptResult(files=[path], rows=[], platform=platform, endpoint=endpoint)
-    result.rows += _read_stream(path, "main", result)
+    records = _read_records(path)
+    result.rows += _read_stream(records, "main", result)
     sub_dir = path.with_suffix("") / "subagents"
     if include_subagents and sub_dir.is_dir():
         for f in sorted(sub_dir.glob("*.jsonl")):
             result.files.append(f)
-            result.rows += _read_stream(f, f.stem, result)
+            result.rows += _read_stream(_read_records(f), f.stem, result)
     result.rows.sort(key=lambda r: r.timestamp)
+    # The last result record has the session's cumulative totals.
+    final = next((d for d in reversed(records) if d.get("type") == "result"), None)
+    if final is not None:
+        _reconcile(result, final)
     return result

@@ -160,6 +160,24 @@ def _breakdown(parts: dict[str, float]) -> str:
     return "\n".join(lines)
 
 
+def _claude_code_check(result: TranscriptResult) -> dict[str, Any] | None:
+    """Claude Code's own totals from the result record, set against the calculator's."""
+    reported = result.reported
+    if reported is None:
+        return None
+    diff = pct = None
+    if reported.total_cost_usd is not None:
+        diff = result.total("total") - reported.total_cost_usd
+        pct = diff / reported.total_cost_usd * 100 if reported.total_cost_usd else None
+    return {
+        "total_cost_usd": reported.total_cost_usd,
+        "num_turns": reported.num_turns,
+        "duration_ms": reported.duration_ms,
+        "difference": diff,
+        "difference_pct": pct,
+    }
+
+
 def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5) -> str:
     rows = result.rows
     out = [
@@ -175,7 +193,7 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
     )
     if not result.complete:
         out.append("Status: INCOMPLETE; totals cover priced attempts only.")
-    if not rows:
+    if not result.priced_rows:
         out.append(
             "No billable assistant attempts could be priced."
             if not result.complete
@@ -183,19 +201,22 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
         )
         out.extend(_transcript_notes(result))
         return "\n".join(out)
-    t0, t1 = rows[0].timestamp, rows[-1].timestamp
-    out.append(
-        f"Span: {datetime.fromtimestamp(t0):%Y-%m-%d %H:%M} -> "
-        f"{datetime.fromtimestamp(t1):%Y-%m-%d %H:%M} ({_fmt_secs(t1 - t0)}), "
-        f"{len(rows)} API requests"
-    )
+    if rows:
+        t0, t1 = rows[0].timestamp, rows[-1].timestamp
+        out.append(
+            f"Span: {datetime.fromtimestamp(t0):%Y-%m-%d %H:%M} -> "
+            f"{datetime.fromtimestamp(t1):%Y-%m-%d %H:%M} ({_fmt_secs(t1 - t0)}), "
+            f"{len(rows)} API requests"
+        )
 
     by: dict[tuple[str, str], list[Any]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0.0])
-    for r in rows:
+    for r in result.priced_rows:
         for a in r.priced_attempts:
-            agg = by[(r.stream if r.stream == "main" else "subagents", a.model)]
+            stream = r.stream if r.stream == "main" or r.reconciled else "subagents"
+            agg = by[(stream, a.model)]
+            attempts = 0 if r.reconciled else 1
             for i, v in enumerate(
-                (1, a.uncached, a.write_5m + a.write_1h, a.read, a.output, a.thinking)
+                (attempts, a.uncached, a.write_5m + a.write_1h, a.read, a.output, a.thinking)
             ):
                 agg[i] += v
             agg[6] += a.cost["total"]
@@ -225,8 +246,19 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
         f"  cache writes: {w5:,} tok @5m, {w1:,} tok @1h; "
         f"thinking: {result.tokens('thinking'):,} of {result.tokens('output'):,} output tok"
     )
+    check = _claude_code_check(result)
+    if check and check["total_cost_usd"] is not None:
+        line = (
+            f"  Claude Code's own total_cost_usd: {usd(check['total_cost_usd'])} "
+            f"vs calculator {usd(result.total('total'))}"
+        )
+        if check["difference_pct"] is not None:
+            line += f" ({check['difference_pct']:+.2f}%)"
+        if result.platform != "anthropic":
+            line += "; Claude Code prices at Claude API list"
+        out.append(line)
 
-    total_in = sum(r.total_input for r in rows)
+    total_in = sum(r.total_input for r in result.priced_rows)
     hit = result.tokens("read") / total_in if total_in else 0
     nocache = result.uncached_equivalent()
     out.append(f"\nCache hit rate: {hit:.1%} of {total_in:,} input tokens")
@@ -249,13 +281,14 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
             out.append(f"  ... {len(misses) - 10} more")
 
     ranked = sorted(rows, key=lambda r: r.cost["total"], reverse=True)[:top]
-    out.append(f"\nMost expensive {len(ranked)} requests:")
-    for r in ranked:
-        out.append(
-            f"  {_when(r.timestamp)}  {r.stream:<24} {usd(r.cost['total']):>10}  "
-            f"in {r.total_input:,} (rd {r.read:,} / wr {r.write_5m + r.write_1h:,}) "
-            f"out {r.output:,}"
-        )
+    if ranked:
+        out.append(f"\nMost expensive {len(ranked)} requests:")
+        for r in ranked:
+            out.append(
+                f"  {_when(r.timestamp)}  {r.stream:<24} {usd(r.cost['total']):>10}  "
+                f"in {r.total_input:,} (rd {r.read:,} / wr {r.write_5m + r.write_1h:,}) "
+                f"out {r.output:,}"
+            )
 
     if per_request:
         table = [
@@ -351,10 +384,12 @@ def transcript_json(result: TranscriptResult) -> dict[str, Any]:
         "complete": result.complete,
         "files": [str(f) for f in result.files],
         "requests": [asdict(r) for r in result.rows],
+        "reconciliation": [asdict(r) for r in result.reconciliation],
         "totals": {
             k: result.total(k)
             for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
         },
+        "claude_code": _claude_code_check(result),
         "uncached_equivalent": result.uncached_equivalent(),
         "cache_miss_penalty": sum(r.miss_penalty for r in result.rows),
         "skipped": result.skipped,

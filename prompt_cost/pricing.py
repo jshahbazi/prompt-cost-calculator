@@ -1,8 +1,9 @@
-"""Claude API price book, transcribed from the public pricing page.
+"""Claude API and Vertex AI price books, transcribed from public pricing pages.
 
-Every number here comes from PRICING_SOURCE as read on PRICING_AS_OF. When the
-page changes, update this table and the date together; nothing else in the
-tool hardcodes a price.
+First-party numbers come from PRICING_SOURCE as read on PRICING_AS_OF; Vertex
+numbers use VERTEX_PRICING_SOURCE and VERTEX_PRICING_AS_OF. When either page
+changes, update its table and date together; nothing else in the tool hardcodes
+a price.
 """
 
 from __future__ import annotations

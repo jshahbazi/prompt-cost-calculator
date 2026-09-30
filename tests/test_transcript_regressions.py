@@ -260,3 +260,64 @@ def test_unsupported_platform_model_is_unpriced_not_estimated(tmp_path: Path) ->
     assert result.skipped == {"claude-opus-4-1": 1}
     assert result.total("total") == 0
     assert any("not on the Vertex AI price list" in warning for warning in result.warnings)
+
+
+def test_action_result_reconciles_fallback_attempts_at_each_models_rate(tmp_path: Path) -> None:
+    usage = _fallback_usage()
+    final = {
+        "type": "result",
+        "modelUsage": {
+            "claude-fable-5": {
+                "inputTokens": 2,
+                "cacheCreationInputTokens": 2289,
+                "cacheReadInputTokens": 80520,
+                "outputTokens": 500,
+            },
+            "claude-opus-4-8": {
+                "inputTokens": 2,
+                "cacheReadInputTokens": 77565,
+                "outputTokens": 1500,
+            },
+        },
+    }
+    session = tmp_path / "claude-execution-output.json"
+    session.write_text(json.dumps([json.loads(_line(usage, "claude-opus-4-8")), final]))
+    result = load_transcript(session)
+    assert len(result.rows) == 1
+    assert [(r.model, r.output, r.total_input) for r in result.reconciliation] == [
+        ("claude-fable-5", 149, 0),
+        ("claude-opus-4-8", 109, 0),
+    ]
+    assert {r.stream for r in result.reconciliation} == {"reconciliation"}
+    extra_output = (149 * 50 + 109 * 25) / 1e6
+    assert result.total("total") == pytest.approx(result.rows[0].cost["total"] + extra_output)
+    assert result.uncached_equivalent() == pytest.approx(1.26827 + extra_output)
+    assert result.tokens("output") == 2000
+    report = render_transcript(result, per_request=False)
+    assert "reconciliation" in report
+    assert "claude-fable-5" in report and "claude-opus-4-8" in report
+
+
+@pytest.mark.parametrize(
+    ("model", "platform"),
+    [("future-model", "anthropic"), ("claude-opus-4-1", "vertex")],
+)
+def test_result_only_unpriced_usage_reports_incomplete(
+    tmp_path: Path, model: str, platform: str
+) -> None:
+    final = {
+        "type": "result",
+        "modelUsage": {model: {"inputTokens": 1000, "outputTokens": 200}},
+    }
+    result = _load(tmp_path, json.dumps(final), platform=platform)
+    assert result.priced_rows == []
+    assert result.skipped == {model: 1}
+    assert not result.complete
+    report = render_transcript(result, per_request=False)
+    assert "INCOMPLETE" in report and model in report
+
+
+def test_result_zero_usage_unknown_model_does_not_mark_bill_incomplete(tmp_path: Path) -> None:
+    final = {"type": "result", "modelUsage": {"future-model": {"outputTokens": 0}}}
+    result = _load(tmp_path, json.dumps(final))
+    assert result.complete and result.skipped == {}

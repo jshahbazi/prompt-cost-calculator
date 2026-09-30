@@ -1,1 +1,1 @@
-"""Actual Claude API prompt cost calculator (see README.md)."""
+"""Prompt cost calculator for Claude API and Vertex AI (see README.md)."""
