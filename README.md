@@ -1,11 +1,17 @@
 # prompt_cost
 
-CLI that prices recorded Claude usage or estimates request costs, including prompt caching, on the Claude API or
-Google Cloud Vertex AI. Prices are transcribed in `prompt_cost/pricing.py` with an as-of date for each source.
+CLI that prices recorded token usage or estimates request costs, including prompt caching, on the Claude API,
+Google Cloud Vertex AI, OpenAI API, and Amazon Bedrock. Prices are transcribed in `prompt_cost/pricing.py`
+with an as-of date for each source. Unsupported model, route, region, and pricing-tier combinations fail
+instead of falling back to another provider's prices.
 
 - Claude API: the [Anthropic pricing page](https://platform.claude.com/docs/en/about-claude/pricing)
 - Vertex AI: the
   [Vertex pricing page](https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing#anthropics-claude-models)
+- OpenAI: the [official OpenAI documentation pricing table](https://developers.openai.com/api/docs/pricing)
+- Bedrock: the [AWS pricing page](https://aws.amazon.com/bedrock/pricing/),
+  [published pricing data](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/bedrockfoundationmodels/USD/current/bedrockfoundationmodels.json),
+  and AWS model cards for inference availability
 
 ```bash
 uv sync
@@ -19,7 +25,81 @@ Development: `uv run pytest`, `uv run ruff check .`, `uv run mypy`.
 | `transcript [path\|session-id\|latest]` | A real Claude Code session. Prices each recorded billing attempt. | Recorded usage at the selected list-price snapshot; warnings identify assumptions |
 | `estimate` | One request built from its parts: prompt, AGENTS.md/CLAUDE.md, tools, other inputs, output, timing | API-assisted or character-based token estimates |
 | `session scenario.yaml` | A timed multi-request conversation, simulating when cache entries expire | Same as `estimate` |
-| `models` | Print the price table (`--platform vertex --endpoint us` for Vertex) | — |
+| `usage [response.json\|responses.jsonl\|-]` | Recorded OpenAI, Anthropic, or Bedrock response usage; `-` reads stdin | Disjoint billed token categories; missing billing detail is marked estimated |
+| `models` | Print the selected platform's price table | Published short-context rates |
+
+## OpenAI and Amazon Bedrock
+
+```bash
+uv run prompt-cost models --platform openai
+uv run prompt-cost estimate --platform openai --model gpt-6.1-sol \
+  --prompt prompt.txt --output-tokens 1000
+uv run prompt-cost session examples/openai_session.yaml
+uv run prompt-cost usage examples/openai_usage.json --platform openai --json
+
+uv run prompt-cost models --platform bedrock --endpoint global --region us-east-1
+uv run prompt-cost estimate --platform bedrock --model claude-sonnet-5-5 \
+  --endpoint global --region us-east-1 --prompt prompt.txt --output-tokens 1000
+uv run prompt-cost usage response.json --platform bedrock \
+  --endpoint us --region us-east-1
+uv run prompt-cost usage examples/bedrock_oss_usage.json --platform bedrock \
+  --endpoint regional --region us-east-1
+```
+
+For scenarios and estimates, an OpenAI model ID selects `openai` when the platform is omitted. Bedrock
+provider/profile IDs select `bedrock`; `us.` and `global.` profiles also select the corresponding route.
+Bare `anthropic.` or `openai.` Bedrock IDs select the `regional` route.
+An explicit platform or route that contradicts a profile ID is an error. Recorded `usage` defaults to
+the Claude API, so specify `--platform openai` or `--platform bedrock` for those responses. A response's
+model field takes precedence over the `--model` fallback; arrays and JSONL retain each record's model.
+
+OpenAI text-model pricing covers GPT-6, GPT-5.6, GPT-5.5/5.4, earlier GPT-5 models, GPT-4.1/4o, selected
+reasoning models, and GPT-5.3 Codex. Run `models --platform openai` for the exact catalog. GPT-5.6 and later
+use a 30-minute cache lifetime and a separate cache-write rate. GPT-6.1 Sol has a 5% cached-input rate;
+the other supported GPT-6/5.6 models use 10%. Supported long-context models price the entire request
+at the long-context rates above 272,000 input tokens. Batch and Fast rates use their published tables.
+First-party regional processing and Flex/Ultrafast tiers are outside this price snapshot.
+
+Older OpenAI models have provider-managed implicit caching. Their estimates default to uncached input,
+and cache simulation is unavailable. Use `usage` with recorded cached-token counts to price their cache
+reads. Newer OpenAI simulations estimate prefix reuse at message boundaries, with routing and hidden
+context called out in warnings. Reasoning tokens count toward output; they are excluded from replayed
+visible history. Server-managed reasoning context requires recorded usage for accurate input counts.
+
+Bedrock supports Anthropic models, OpenAI frontier models, and OpenAI's `gpt-oss-120b`/`gpt-oss-20b`.
+Its price book distinguishes `global`, `us` geographic, and `regional` in-region routes and checks the
+source region. The audited region scope is `us-east-1`, `us-east-2`, and `us-west-2`; each model has its
+own route and region availability. `models --platform bedrock --endpoint <route> --region <region>` lists
+the priced combinations. Missing published rates, unsupported Fast/Batch tiers, and unaudited legacy
+Claude long-context rates are errors. Bedrock Batch does not support prompt caching: use `--caching none`.
+Cache simulation is also disabled for routes/models whose cache capabilities are not established.
+
+The `usage` command accepts an API response containing `usage`, a bare usage object with `--model`, or
+a JSON array/JSONL of responses. OpenAI Responses and Chat Completions input totals include cached input
+and cache writes; the calculator subtracts those subsets before charging ordinary input. Reasoning tokens
+are already included in output and are never added a second time. Anthropic `input_tokens` and Bedrock
+Converse `inputTokens` exclude cache reads and writes, so those categories are added to the total input.
+Bedrock OpenAI Responses follow the OpenAI convention. Conflicting counters and negative/fractional
+counts are errors.
+
+Anthropic `usage.iterations` records are priced separately at each model's rates, including tool loops,
+compaction, and fallback attempts. Their top-level duplicate counters are not added again. Recorded
+residency, speed, and service-tier metadata must match the selected pricing options. Zero-output
+refusals use the documented category billing rules; missing refusal evidence is marked incomplete.
+One `usage` invocation uses one speed/batch selection; split mixed-speed records into separate runs.
+Earlier fallback attempts on fast-capable Claude models require their own speed metadata.
+
+Missing OpenAI cache counters or Claude write TTLs produce `status: estimated`, `complete: false`, and
+warnings. A missing premium-write count is priced at the ordinary input rate and may understate cost.
+Use `--ttl 5m` or `--ttl 1h` for recorded Claude writes whose lifetime is known but not included in the
+response. `usage` exits successfully after printing an estimated report; invalid/unpriced inputs exit `2`.
+Reports cover token costs only; provider-hosted tool fees, audio/video/image-generation rates, provisioned
+throughput, commitments, and account discounts are outside their scope.
+
+OpenAI and Bedrock `estimate`/`session` token counts use local character estimates, independent of
+Anthropic credentials. OpenAI tool definitions use an estimated JSON token count without Claude's hidden
+tool prompt constants. OpenAI image dimensions and Claude built-in tools are rejected; supply measured
+image token counts as `{tokens: N}` in a scenario. No OpenAI or Bedrock inference request is made.
 
 ## Claude API or Vertex AI
 
@@ -69,7 +149,7 @@ On Vertex:
   If the gap outlives the TTL, the whole prefix is written again. Prefixes below the model's minimum cacheable
   length (512–4,096 tokens) never cache.
 
-`estimate` and `session` also print the same traffic under other policies: no caching, 5m TTL, 1h TTL, and batch.
+`estimate` and `session` also print the same traffic under supported alternative cache lifetimes and batch.
 Each alternative retains its own warnings. Batch comparisons reuse the scenario's supplied timings, so their
 cache hits are an optimistic scheduling assumption. They also show the cost if every request misses cache,
 including the selected cache-write premium; asynchronous batch execution can run concurrently and out of order.
@@ -183,7 +263,6 @@ runs the total was 7–25% low before reconciliation and equalled `total_cost_us
 - Parallel requests. A cache entry is readable only once its writer starts streaming; overlapping requests
   get a warning.
 - Code-execution container hours and Managed Agents runtime ($0.08/session-hour)
-- Amazon Bedrock prices
 - Sonnet 4.5 / Sonnet 4 first-party requests over 200K tokens made under the old 1M-context beta. That beta
   charged a premium the current pricing page no longer lists; the transcript report warns on such rows.
 

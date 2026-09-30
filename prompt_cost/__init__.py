@@ -1,1 +1,1 @@
-"""Prompt cost calculator for Claude API and Vertex AI (see README.md)."""
+"""Token cost calculator for Anthropic, OpenAI, Vertex AI, and Bedrock."""

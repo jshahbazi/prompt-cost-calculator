@@ -15,6 +15,7 @@ that the unknown content is the same. Display labels never set cache identity.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,7 +24,14 @@ from typing import Any
 
 import yaml
 
-from .pricing import TEXT_EDITOR_TOOL_TOKENS, ModelPrice, resolve_model
+from .pricing import (
+    TEXT_EDITOR_TOOL_TOKENS,
+    ModelPrice,
+    cache_policy,
+    default_model,
+    model_endpoint,
+    resolve_model,
+)
 from .sim import Request, Segment, Settings
 from .tokens import TokenCounter, image_tokens, text_digest
 
@@ -34,18 +42,43 @@ def parse_duration(value: Any) -> float:
     """Seconds from 90, "90", "1m30s", "2h", "250ms"."""
     if value is None:
         return 0.0
+    if isinstance(value, bool):
+        raise ValueError("duration must be a finite number of seconds or a duration string")
     if isinstance(value, (int, float)):
-        return float(value)
+        seconds = float(value)
+        if not math.isfinite(seconds):
+            raise ValueError("duration must be finite")
+        return seconds
     text = str(value).strip().lower()
     try:
-        return float(text)
+        seconds = float(text)
     except ValueError:
         pass
+    else:
+        if not math.isfinite(seconds):
+            raise ValueError("duration must be finite")
+        return seconds
     parts = _DUR.findall(text)
     if not parts or "".join(n + u for n, u in parts) != text.replace(" ", ""):
         raise ValueError(f"cannot parse duration {value!r} (use seconds or e.g. 1m30s)")
     scale = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
-    return sum(float(n) * scale[u] for n, u in parts)
+    seconds = sum(float(n) * scale[u] for n, u in parts)
+    if not math.isfinite(seconds):
+        raise ValueError("duration must be finite")
+    return seconds
+
+
+def _count(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer (got {value!r})")
+    return value
+
+
+def _flag(data: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = data.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean (got {value!r})")
+    return value
 
 
 def _parse_at(value: Any) -> float:
@@ -105,9 +138,13 @@ class Builder:
             if "text" in source:
                 return self.counter.count(source["text"], self.model), text_digest(source["text"])
             if "tokens" in source:
-                n = int(source["tokens"])
+                n = _count(source["tokens"], "tokens")
                 return n, self._unknown_digest("tokens", n, source)
             if "image" in source:
+                if self.counter.provider == "openai":
+                    raise ValueError(
+                        "OpenAI image dimensions are model-specific; use {tokens: N} instead"
+                    )
                 w, h = (int(x) for x in str(source["image"]).lower().split("x"))
                 self.counter.note_estimate("image dimensions with model-specific resizing")
                 return image_tokens(w, h, self.model), self._unknown_digest("image", [w, h], source)
@@ -136,10 +173,17 @@ class Builder:
             return None
         body = json.dumps(tools, sort_keys=True)
         m = self.model
+        if self.counter.provider == "openai" and builtin:
+            raise ValueError(
+                "Claude built-in tools (bash, text_editor) are not supported for OpenAI"
+            )
         measured = self.counter.count_tools(tools, m, tool_choice)
         if measured is not None:
             tokens = measured  # definitions + hidden tool-use system prompt, API estimate
         else:
+            if self.counter.provider == "openai":
+                tokens = self.counter.count(body, m) if tools else 0
+                return Segment("tools", tokens, text_digest(body + "|" + tool_choice))
             overhead = m.tool_prompt_any if tool_choice in {"any", "tool"} else m.tool_prompt_auto
             if overhead is None:
                 overhead = 406 if tool_choice in {"any", "tool"} else 286
@@ -165,19 +209,66 @@ class Builder:
 
 def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None = None) -> Loaded:
     spec = {**spec, **{k: v for k, v in (overrides or {}).items() if v is not None}}
-    model = resolve_model(spec.get("model", "claude-opus-5"))
+    requested_model = spec.get("model")
+    platform = str(spec.get("platform", ""))
+    raw_model = str(requested_model or "")
+    route = model_endpoint(raw_model) if raw_model else None
+    bedrock_id = route is not None or raw_model.lower().startswith(("anthropic.", "openai."))
+    if bedrock_id and platform and platform != "bedrock":
+        raise ValueError(f"Bedrock model ID contradicts explicit platform {platform!r}")
+    if bedrock_id and not platform:
+        platform = "bedrock"
+    if route and "endpoint" in spec and spec["endpoint"] != route:
+        raise ValueError(
+            f"model route {route!r} contradicts explicit endpoint {spec['endpoint']!r}"
+        )
+    if requested_model is None:
+        requested_model = default_model(platform) if platform else "claude-opus-5"
+    model = resolve_model(requested_model)
+    provider = model.provider
+    if not platform:
+        platform = "openai" if provider == "openai" else "anthropic"
+    if not spec.get("platform") and model.model_id.startswith("gpt-oss"):
+        platform = "bedrock"
+    policy = cache_policy(model, platform)
+    ttl = str(spec.get("ttl", policy.default_ttl))
+    caching = str(spec.get("caching", "auto" if policy.simulated else "none"))
+    geo = spec.get("inference_geo", "global")
+    if geo not in ("global", "us"):
+        raise ValueError("inference_geo must be global or us")
+    speed = spec.get("speed", "standard")
+    if speed not in ("standard", "fast"):
+        raise ValueError("speed must be standard or fast")
     settings = Settings(
         model=model,
-        ttl=str(spec.get("ttl", "5m")),
-        caching=str(spec.get("caching", "auto")),
-        batch=bool(spec.get("batch", False)),
-        geo_us=str(spec.get("inference_geo", "global")) == "us",
-        fast=str(spec.get("speed", "standard")) == "fast",
-        platform=str(spec.get("platform", "anthropic")),
-        endpoint=str(spec.get("endpoint", "global")),
+        ttl=ttl,
+        caching=caching,
+        batch=_flag(spec, "batch"),
+        geo_us=geo == "us",
+        fast=speed == "fast",
+        platform=platform,
+        endpoint=str(
+            spec.get(
+                "endpoint",
+                route
+                or (
+                    "regional"
+                    if platform == "bedrock" and model.model_id.startswith("gpt-oss")
+                    else "global"
+                ),
+            )
+        ),
+        region=str(spec.get("region", "us-east-1")),
     )
+    errors = settings.validate()
+    if errors:
+        raise ValueError("; ".join(errors))
     counter = TokenCounter(
-        spec.get("tokenizer", "auto"), spec.get("vertex_project"), spec.get("vertex_region")
+        spec.get("tokenizer", "auto"),
+        spec.get("vertex_project"),
+        spec.get("vertex_region"),
+        platform=platform,
+        provider=provider,
     )
     b = Builder(model, counter, base_dir)
 
@@ -210,6 +301,8 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
     for i, r in enumerate(spec.get("requests", []) or []):
         label = str(r.get("label", f"req{i + 1}"))
         duration = parse_duration(r.get("duration", 0))
+        if duration < 0:
+            raise ValueError(f"{label}: duration must be non-negative")
         if "at" in r:
             start = _parse_at(r["at"])
         elif prev_end is None:
@@ -222,10 +315,10 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
             if r.get(key) is not None:
                 new_input.append(b.segment(f"{label}:{key}", r[key], kind=kinds[key]))
         out_n, out_d = b.measure(r.get("output"))
-        extra = int(r.get("output_tokens", 0))
+        extra = _count(r.get("output_tokens", 0), "output_tokens")
         extra_d = b.measure({"tokens": extra})[1] if extra else "none"
         out_n += extra
-        thinking = int(r.get("thinking_tokens", 0))
+        thinking = _count(r.get("thinking_tokens", 0), "thinking_tokens")
         thinking_d = b.measure({"tokens": thinking})[1] if thinking else "none"
         requests.append(
             Request(
@@ -236,9 +329,9 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
                 output_tokens=out_n + thinking,
                 thinking_tokens=thinking,
                 output_digest=text_digest(json.dumps([out_d, extra_d])),
-                web_searches=int(r.get("web_searches", 0)),
-                fresh_conversation=bool(r.get("new_conversation", False)),
-                counted=bool(r.get("counted", True)),
+                web_searches=_count(r.get("web_searches", 0), "web_searches"),
+                fresh_conversation=_flag(r, "new_conversation"),
+                counted=_flag(r, "counted", True),
                 tool_result_only=(
                     r.get("tool_results") is not None
                     and r.get("user") is None

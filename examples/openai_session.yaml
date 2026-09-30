@@ -1,0 +1,17 @@
+platform: openai
+model: gpt-6.1-sol
+tokenizer: estimate
+ttl: 30m
+caching: auto
+context:
+  system: {tokens: 2000, id: reusable_instructions}
+requests:
+  - label: first
+    user: {tokens: 100}
+    output_tokens: 300
+    thinking_tokens: 100
+    duration: 20s
+  - label: follow_up
+    gap: 10m
+    user: {tokens: 100}
+    output_tokens: 200

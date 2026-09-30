@@ -1,0 +1,10 @@
+{
+  "model": "gpt-6.1-sol",
+  "usage": {
+    "input_tokens": 2000,
+    "input_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 500},
+    "output_tokens": 100,
+    "output_tokens_details": {"reasoning_tokens": 20},
+    "total_tokens": 2100
+  }
+}
