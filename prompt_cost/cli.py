@@ -1,8 +1,8 @@
-"""prompt-cost: actual Claude API prompt costs, caching included.
+"""prompt-cost: recorded Claude usage and request cost estimates, caching included.
 
 estimate    one request built from files/flags (prompt, CLAUDE.md, tools, output, timing)
 session     a timed multi-request scenario file (YAML/JSON) with cache expiry
-transcript  exact cost of a real Claude Code session from its JSONL usage records
+transcript  price a real Claude Code session's recorded billing attempts
 models      the price table
 """
 
@@ -26,7 +26,7 @@ from .pricing import (
     VERTEX_PRICING_SOURCE,
 )
 from .scenario import Loaded, load, load_file, parse_duration
-from .sim import Settings, simulate, unit_rates, what_if
+from .sim import Settings, policy_comparisons, simulate, unit_rates
 from .transcript import find_transcript, load_transcript
 
 
@@ -113,14 +113,25 @@ def _overrides(a: argparse.Namespace) -> dict[str, Any]:
 
 def _run_sim(loaded: Loaded, a: argparse.Namespace) -> int:
     result = simulate(loaded.prefix, loaded.requests, loaded.settings)
-    alt = None if a.no_what_if else what_if(loaded.prefix, loaded.requests, loaded.settings)
+    details = (
+        None
+        if a.no_what_if
+        else policy_comparisons(loaded.prefix, loaded.requests, loaded.settings)
+    )
+    alt = None if details is None else {name: value.total for name, value in details.items()}
     counter = loaded.counter
     if a.json:
-        print(json.dumps(report.sim_json(result, alt, counter.exact), indent=2, default=str))
+        print(
+            json.dumps(
+                report.sim_json(result, alt, counter.exact, details, counter.provenance),
+                indent=2,
+                default=str,
+            )
+        )
     else:
         print(
             report.render_sim(
-                result, alt, counter.backend, [(s.label, s.tokens) for s in loaded.prefix]
+                result, alt, counter.backend, [(s.label, s.tokens) for s in loaded.prefix], details
             )
         )
     return 0
@@ -179,7 +190,7 @@ def cmd_transcript(a: argparse.Namespace) -> int:
         print(json.dumps(report.transcript_json(result), indent=2, default=str))
     else:
         print(report.render_transcript(result, per_request=a.per_request, top=a.top))
-    return 0
+    return 0 if result.complete else 2
 
 
 def cmd_models(a: argparse.Namespace) -> int:
@@ -269,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     _common(s)
     s.set_defaults(func=cmd_session)
 
-    t = sub.add_parser("transcript", help="exact cost of a Claude Code session")
+    t = sub.add_parser("transcript", help="price recorded Claude Code usage")
     t.add_argument(
         "ref", nargs="?", default="latest", help="transcript path, session id, or 'latest'"
     )

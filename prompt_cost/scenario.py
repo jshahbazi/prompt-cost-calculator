@@ -3,9 +3,13 @@
 A content source is any of:
   "literal text"
   {file: path}              text file (relative to the scenario file)
-  {tokens: 1234}            a known token count
-  {image: "1920x1080"}      image input, ~(w*h)/750 tokens
+  {tokens: 1234}            a supplied token count
+  {image: "1920x1080"}      model-specific image dimension estimate
   [ ...sources... ]         concatenation
+
+Literal/file identities follow content. Tokens and image dimensions do not
+identify content: each occurrence is distinct unless an explicit ``id`` asserts
+that the unknown content is the same. Display labels never set cache identity.
 """
 
 from __future__ import annotations
@@ -65,6 +69,15 @@ class Builder:
         self.model = model
         self.counter = counter
         self.base_dir = base_dir
+        self._unknown_index = 0
+
+    def _unknown_digest(self, kind: str, value: Any, source: dict[str, Any]) -> str:
+        if "id" in source:
+            identity = ["explicit", source["id"]]
+        else:
+            self._unknown_index += 1
+            identity = ["occurrence", self._unknown_index]
+        return text_digest(json.dumps([kind, value, identity], sort_keys=True))
 
     def _read(self, path: str) -> str:
         p = Path(path).expanduser()
@@ -92,15 +105,19 @@ class Builder:
             if "text" in source:
                 return self.counter.count(source["text"], self.model), text_digest(source["text"])
             if "tokens" in source:
-                return int(source["tokens"]), f"tokens:{source['tokens']}:{source.get('id', '')}"
+                n = int(source["tokens"])
+                return n, self._unknown_digest("tokens", n, source)
             if "image" in source:
                 w, h = (int(x) for x in str(source["image"]).lower().split("x"))
-                return image_tokens(w, h), f"image:{source['image']}:{source.get('id', '')}"
+                self.counter.note_estimate("image dimensions with model-specific resizing")
+                return image_tokens(w, h, self.model), self._unknown_digest("image", [w, h], source)
         raise ValueError(f"unrecognized content source: {source!r}")
 
-    def segment(self, label: str, source: Any, breakpoint_after: bool = False) -> Segment:
+    def segment(
+        self, label: str, source: Any, breakpoint_after: bool = False, kind: str = "text"
+    ) -> Segment:
         n, d = self.measure(source)
-        return Segment(label, n, d, breakpoint_after)
+        return Segment(label, n, d, breakpoint_after, kind)
 
     def tools_segment(
         self, tools_source: Any, builtin: list[str], tool_choice: str
@@ -119,19 +136,28 @@ class Builder:
             return None
         body = json.dumps(tools, sort_keys=True)
         m = self.model
-        exact = self.counter.count_tools(tools, m, tool_choice)
-        if exact is not None:
-            tokens = exact  # definitions + hidden tool-use system prompt, measured
+        measured = self.counter.count_tools(tools, m, tool_choice)
+        if measured is not None:
+            tokens = measured  # definitions + hidden tool-use system prompt, API estimate
         else:
             overhead = m.tool_prompt_any if tool_choice in {"any", "tool"} else m.tool_prompt_auto
             if overhead is None:
                 overhead = 406 if tool_choice in {"any", "tool"} else 286
+                self.counter.note_estimate("fallback tool-use system prompt constant")
+            else:
+                self.counter.note_estimate("published tool-use system prompt constant")
             tokens = (self.counter.count(body, m) if tools else 0) + overhead
         for name in builtin:
             if name == "bash":
                 tokens += m.bash_tool_tokens or 325
+                self.counter.note_estimate(
+                    "published bash tool constant"
+                    if m.bash_tool_tokens is not None
+                    else "fallback bash tool constant"
+                )
             elif name == "text_editor":
                 tokens += TEXT_EDITOR_TOOL_TOKENS
+                self.counter.note_estimate("published text editor tool constant")
             else:
                 raise ValueError(f"unknown builtin tool {name!r} (bash, text_editor)")
         return Segment("tools", tokens, text_digest(body + "|".join(builtin) + tool_choice))
@@ -191,12 +217,16 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
         else:
             start = prev_end + parse_duration(r.get("gap", 0))
         new_input: list[Segment] = []
+        kinds = {"tool_results": "tool_result", "user": "user", "attachments": "attachment"}
         for key in ("tool_results", "user", "attachments"):
             if r.get(key) is not None:
-                new_input.append(b.segment(f"{label}:{key}", r[key]))
+                new_input.append(b.segment(f"{label}:{key}", r[key], kind=kinds[key]))
         out_n, out_d = b.measure(r.get("output"))
-        out_n += int(r.get("output_tokens", 0))
+        extra = int(r.get("output_tokens", 0))
+        extra_d = b.measure({"tokens": extra})[1] if extra else "none"
+        out_n += extra
         thinking = int(r.get("thinking_tokens", 0))
+        thinking_d = b.measure({"tokens": thinking})[1] if thinking else "none"
         requests.append(
             Request(
                 label=label,
@@ -205,10 +235,16 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
                 new_input=new_input,
                 output_tokens=out_n + thinking,
                 thinking_tokens=thinking,
-                output_digest=f"{out_d}:{label}",
+                output_digest=text_digest(json.dumps([out_d, extra_d])),
                 web_searches=int(r.get("web_searches", 0)),
                 fresh_conversation=bool(r.get("new_conversation", False)),
                 counted=bool(r.get("counted", True)),
+                tool_result_only=(
+                    r.get("tool_results") is not None
+                    and r.get("user") is None
+                    and r.get("attachments") is None
+                ),
+                thinking_digest=thinking_d if thinking else "",
             )
         )
         prev_end = start + duration

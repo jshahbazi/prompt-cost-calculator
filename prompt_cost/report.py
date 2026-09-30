@@ -13,7 +13,7 @@ from .pricing import (
     VERTEX_PRICING_AS_OF,
     VERTEX_PRICING_SOURCE,
 )
-from .sim import Settings, SimResult, _fmt_secs, unit_rates
+from .sim import PolicyComparison, Settings, SimResult, _fmt_secs, unit_rates
 from .transcript import TranscriptResult
 
 
@@ -64,6 +64,7 @@ def render_sim(
     what_if: dict[str, float] | None,
     token_backend: str,
     prefix_labels: list[tuple[str, int]],
+    what_if_details: dict[str, PolicyComparison] | None = None,
 ) -> str:
     s = result.settings
     out = [f"Pricing: {_source(s.platform)}", _rates(s)]
@@ -138,6 +139,11 @@ def render_sim(
             out.append(
                 f"  {name:<18} {usd(total):>12}   ({'+' if delta >= 0 else '-'}{usd(abs(delta))})"
             )
+            detail = (what_if_details or {}).get(name)
+            if detail is not None:
+                if detail.cold_cache_total is not None:
+                    out.append(f"    Every request misses cache: {usd(detail.cold_cache_total)}")
+                out.extend(f"    - {warning}" for warning in dict.fromkeys(detail.warnings))
     notes = list(s.model.notes) + result.warnings
     if notes:
         out.append("\nNotes:")
@@ -167,8 +173,15 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
         + ", ".join(str(f) for f in result.files[:1])
         + (f" + {len(result.files) - 1} subagent transcript(s)" if len(result.files) > 1 else "")
     )
+    if not result.complete:
+        out.append("Status: INCOMPLETE; totals cover priced attempts only.")
     if not rows:
-        out.append("No billable assistant messages found.")
+        out.append(
+            "No billable assistant attempts could be priced."
+            if not result.complete
+            else "No billable assistant messages found."
+        )
+        out.extend(_transcript_notes(result))
         return "\n".join(out)
     t0, t1 = rows[0].timestamp, rows[-1].timestamp
     out.append(
@@ -179,12 +192,13 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
 
     by: dict[tuple[str, str], list[Any]] = defaultdict(lambda: [0, 0, 0, 0, 0, 0, 0.0])
     for r in rows:
-        agg = by[(r.stream if r.stream == "main" else "subagents", r.model)]
-        for i, v in enumerate(
-            (1, r.uncached, r.write_5m + r.write_1h, r.read, r.output, r.thinking)
-        ):
-            agg[i] += v
-        agg[6] += r.cost["total"]
+        for a in r.priced_attempts:
+            agg = by[(r.stream if r.stream == "main" else "subagents", a.model)]
+            for i, v in enumerate(
+                (1, a.uncached, a.write_5m + a.write_1h, a.read, a.output, a.thinking)
+            ):
+                agg[i] += v
+            agg[6] += a.cost["total"]
     table = [
         [stream, model, f"{a[0]}", f"{a[1]:,}", f"{a[2]:,}", f"{a[3]:,}", f"{a[4]:,}", usd(a[6])]
         for (stream, model), a in sorted(by.items())
@@ -192,7 +206,7 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
     out.append("")
     out.append(
         _table(
-            ["stream", "model", "reqs", "uncached", "cache-wr", "cache-rd", "output", "cost"],
+            ["stream", "model", "attempts", "uncached", "cache-wr", "cache-rd", "output", "cost"],
             table,
             right={2, 3, 4, 5, 6, 7},
         )
@@ -276,17 +290,28 @@ def render_transcript(result: TranscriptResult, per_request: bool, top: int = 5)
                 right={2, 3, 4, 5, 6, 7},
             )
         )
-    if result.skipped:
-        out.append(
-            "\nSkipped (unpriced model): "
-            + ", ".join(f"{k} x{v}" for k, v in result.skipped.items())
-        )
-    for w in dict.fromkeys(result.warnings):
-        out.append(f"  - {w}")
+    out.extend(_transcript_notes(result))
     return "\n".join(out)
 
 
-def sim_json(result: SimResult, what_if: dict[str, float] | None, exact: bool) -> dict[str, Any]:
+def _transcript_notes(result: TranscriptResult) -> list[str]:
+    notes = []
+    if result.skipped:
+        notes.append(
+            "\nSkipped (unpriced billable attempts): "
+            + ", ".join(f"{k} x{v}" for k, v in result.skipped.items())
+        )
+    notes.extend(f"  - {w}" for w in dict.fromkeys(result.warnings))
+    return notes
+
+
+def sim_json(
+    result: SimResult,
+    what_if: dict[str, float] | None,
+    exact: bool,
+    what_if_details: dict[str, PolicyComparison] | None = None,
+    token_provenance: list[str] | None = None,
+) -> dict[str, Any]:
     s = result.settings
     return {
         "pricing_source": _source(s.platform),
@@ -301,12 +326,18 @@ def sim_json(result: SimResult, what_if: dict[str, float] | None, exact: bool) -
             "fast": s.fast,
         },
         "exact_tokens": exact,
+        "token_provenance": token_provenance or [],
         "requests": [asdict(r) for r in result.rows],
         "totals": {
             k: result.total(k)
             for k in ("input", "cache_write", "cache_read", "output", "web_search", "total")
         },
         "what_if": what_if,
+        "what_if_details": (
+            None
+            if what_if_details is None
+            else {name: asdict(detail) for name, detail in what_if_details.items()}
+        ),
         "warnings": result.warnings,
     }
 
@@ -316,6 +347,8 @@ def transcript_json(result: TranscriptResult) -> dict[str, Any]:
         "pricing_source": _source(result.platform),
         "platform": result.platform,
         "endpoint": result.endpoint,
+        "status": result.status,
+        "complete": result.complete,
         "files": [str(f) for f in result.files],
         "requests": [asdict(r) for r in result.rows],
         "totals": {
@@ -325,4 +358,5 @@ def transcript_json(result: TranscriptResult) -> dict[str, Any]:
         "uncached_equivalent": result.uncached_equivalent(),
         "cache_miss_penalty": sum(r.miss_penalty for r in result.rows),
         "skipped": result.skipped,
+        "warnings": list(dict.fromkeys(result.warnings)),
     }
