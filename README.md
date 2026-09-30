@@ -1,6 +1,6 @@
 # prompt_cost
 
-CLI that works out what Claude requests actually cost, including prompt caching, on the Claude API or
+CLI that prices recorded Claude usage or estimates request costs, including prompt caching, on the Claude API or
 Google Cloud Vertex AI. Prices are transcribed in `prompt_cost/pricing.py` with an as-of date for each source.
 
 - Claude API: the [Anthropic pricing page](https://platform.claude.com/docs/en/about-claude/pricing)
@@ -16,8 +16,8 @@ Development: `uv run pytest`, `uv run ruff check .`, `uv run mypy`.
 
 | Command | Use it for | Accuracy |
 |---|---|---|
-| `transcript [path\|session-id\|latest]` | A real Claude Code session. Prices each request's recorded `usage` block. | Exact tokens at the selected platform's list price |
-| `estimate` | One request built from its parts: prompt, AGENTS.md/CLAUDE.md, tools, other inputs, output, timing | Exact tokens with `--tokenizer vertex/api`, otherwise estimated |
+| `transcript [path\|session-id\|latest]` | A real Claude Code session. Prices each recorded billing attempt. | Recorded usage at the selected list-price snapshot; warnings identify assumptions |
+| `estimate` | One request built from its parts: prompt, AGENTS.md/CLAUDE.md, tools, other inputs, output, timing | API-assisted or character-based token estimates |
 | `session scenario.yaml` | A timed multi-request conversation, simulating when cache entries expire | Same as `estimate` |
 | `models` | Print the price table (`--platform vertex --endpoint us` for Vertex) | — |
 
@@ -43,12 +43,13 @@ On Vertex:
   $2 / $10. The tool uses the published figure and warns on batch runs that hit it.
 - **Web search:** Vertex's price table lists web search for Haiku 4.5, Sonnet 4.5/4.6, Sonnet 4 and Opus
   4/4.5/4.6 only. Searches on other models are still priced at $10/1k, with a warning.
-- **Page errata:** every Vertex cell was checked against the tool (575 cells, both tiers, all 7 endpoints).
+- **Page errata:** the 2026-09-23 Vertex snapshot was checked against the tool (575 cells, both tiers, all 7 endpoints).
   The only mismatches were stray, duplicated or mislabelled rows on Google's page; see the comment in
   `pricing.py`. Two judgment calls:
   - The long-context threshold is ≥ 200K. The footnote says ≥; the column header says >.
   - Long-context batch requests get 50% off the long-context rates. The page prints no batch rates for that
     tier.
+- **Sonnet 5.5:** added from the 2026-09-30 pricing pages at $2 / $10 globally and 1.1x on `us`/`eu`.
 - **Token counting** on Vertex is free per Google's docs, with a default quota of 2,000 requests/minute.
 
 ## What goes into the cost
@@ -56,7 +57,9 @@ On Vertex:
 - **Input by type:** uncached input at the base rate, 5m cache writes at 1.25x, 1h cache writes at 2x, and cache
   reads at 0.1x (0.05x on Opus 5.5, 0.025x on Fable/Mythos 5.1).
 - **Output:** thinking tokens are billed as output. On models that keep prior-turn thinking blocks (Opus 4.5+,
-  Sonnet 4.6+, Fable/Mythos), those thinking tokens are billed again as input on later turns.
+  Sonnet 4.6+, Fable/Mythos), those thinking tokens are billed again as input on later turns. Earlier models
+  retain thinking through tool-result continuations; ordinary user input then removes all prior thinking
+  and invalidates the cached prefix after the first removed block.
 - **Tools:** the tool definitions plus the hidden tool-use system prompt (286–804 tokens depending on the model
   and `tool_choice`), and the Anthropic-defined bash (+244/325) and text-editor (+700) tools.
 - **Modifiers, stacked the way the docs describe:** fast mode base rates first, then cache multipliers, then
@@ -67,6 +70,9 @@ On Vertex:
   length (512–4,096 tokens) never cache.
 
 `estimate` and `session` also print the same traffic under other policies: no caching, 5m TTL, 1h TTL, and batch.
+Each alternative retains its own warnings. Batch comparisons reuse the scenario's supplied timings, so their
+cache hits are an optimistic scheduling assumption. They also show the cost if every request misses cache,
+including the selected cache-write premium; asynchronous batch execution can run concurrently and out of order.
 
 ## Token counts
 
@@ -77,8 +83,14 @@ On Vertex:
 3. A character estimate otherwise: about 4 chars per token, x1.3 on the Claude 4.7+ tokenizer. The report
    labels this as ESTIMATED.
 
-`count_tokens` is free. For tool definitions it also measures the hidden tool-use system prompt exactly.
-Checked on Vertex: counts for separate segments add up to the combined count within 1 token.
+`count_tokens` is free and returns an estimate. This tool counts text segments independently, so it does not
+measure a complete structured request. Tool definitions use the endpoint's estimate of the hidden tool-use
+system prompt. Built-in tool constants and image dimensions remain local estimates even with an API backend.
+Reports identify those sources, and simulation JSON always sets `exact_tokens` to `false`.
+
+Images use the [documented resizing and 28x28 patch rules](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates):
+standard models have a 1568-pixel edge limit and 1568 visual-token budget; Claude 4.7+ models have limits of
+2576 pixels and 4784 visual tokens. Dimensions estimate token cost without validating image bytes or uploads.
 
 ```bash
 uv run prompt-cost estimate --tokenizer vertex --vertex-project YOUR_GCP_PROJECT \
@@ -100,6 +112,27 @@ See `examples/coding_session.yaml`. Each request takes:
 - `new_conversation: true`: keeps the stable context and drops the history
 
 A content source is literal text, `{file: path}`, `{tokens: N}`, `{image: "WxH"}`, or a list of these.
+Literal/file identities follow their content. Token counts and image dimensions do not identify content:
+each occurrence gets a distinct identity by default. Supply an `id`, such as `{tokens: 5000, id: manual}`,
+only when repeated sources represent the same content and should share cache entries. Known output content
+also follows its content; labels are display metadata and never affect cache hits. Count-only output and
+thinking get distinct identities because their content is unspecified.
+
+## Transcript completeness and JSON output
+
+Transcript reports retain one record per billed attempt, including its model, token counts, modifiers, and
+cost. Per-model totals and the no-cache comparison use those attempt records. Nonempty `usage.iterations`
+is authoritative even when it has one entry; cumulative streaming snapshots are deduplicated without
+adding repeated usage counters.
+
+Unpriced billable attempts make the report incomplete. Both text and JSON show that status, and the CLI
+returns exit code `2` after printing the partial report. JSON includes `complete`, `status`, `skipped`,
+and `warnings`; `complete` describes coverage, while warnings can still identify pricing assumptions in
+a complete report. A missing cache-write TTL split, for example, is priced as 5m with a warning.
+
+Simulation JSON keeps the numeric `what_if` totals and adds `what_if_details` with each alternative's
+`total`, `warnings`, and optional `cold_cache_total`. `token_provenance` records the counting backend and
+local approximation sources. `--no-what-if` sets both comparison fields to `null`.
 
 The scenario-level `platform` defaults to `anthropic`. Set `platform: vertex` and choose a Vertex `endpoint`
 (`global`, `us`, `eu`, `us-east5`, `europe-west1`, `asia-southeast1`, or `asia-east1`) to use Google's prices.

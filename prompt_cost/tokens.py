@@ -1,4 +1,4 @@
-"""Token counting: exact via the count_tokens API, or a labeled estimate.
+"""Token counting using API estimates or a character heuristic.
 
 Backends:
   api       first-party Claude API (ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN
@@ -10,8 +10,10 @@ Backends:
   auto      api if an Anthropic credential is set, else vertex if a project is
             known, else estimate
 
-count_tokens is free on both APIs and exact per model, including the hidden
-tool-use system prompt when tools are passed.
+count_tokens is free on both APIs and returns a model-specific estimate,
+including the hidden tool-use system prompt when tools are passed. Actual
+billed input can differ. Local image/tool approximations keep their provenance
+even when text is counted through an API.
 """
 
 from __future__ import annotations
@@ -56,18 +58,31 @@ class TokenCounter:
         self._client: Any = None
         self._overhead: dict[str, int] = {}
         self.used_estimate = method == "estimate"
+        if method == "estimate":
+            source = "character heuristic"
+        elif method == "vertex":
+            source = (
+                f"count_tokens estimate on Vertex {self.vertex_project}/{self.vertex_region}"
+            )
+        else:
+            source = "count_tokens estimate on the Claude API"
+        self.provenance = [source]
 
     @property
     def exact(self) -> bool:
-        return not self.used_estimate
+        # The endpoint itself documents its result as an estimate, and our
+        # additive segment counts are not measured as one rendered request.
+        return False
 
     @property
     def backend(self) -> str:
-        if self.used_estimate:
-            return "ESTIMATED from characters (pass --tokenizer vertex/api for exact counts)"
-        if self.method == "vertex":
-            return f"exact (count_tokens on Vertex {self.vertex_project}/{self.vertex_region})"
-        return "exact (count_tokens on the Claude API)"
+        return "ESTIMATED: " + "; ".join(self.provenance)
+
+    def note_estimate(self, source: str) -> None:
+        """Record a local approximation used alongside the selected backend."""
+        self.used_estimate = True
+        if source not in self.provenance:
+            self.provenance.append(source)
 
     def count(self, text: str, model: ModelPrice) -> int:
         if not text:
@@ -77,8 +92,7 @@ class TokenCounter:
         return max(self._raw(text, model.model_id) - self._framing(model.model_id), 0)
 
     def count_tools(self, tools: list[Any], model: ModelPrice, tool_choice: str) -> int | None:
-        """Exact tokens added by ``tools`` (definitions + tool-use system
-        prompt), or None when counting is estimated."""
+        """API-estimated tokens added by tools, or None for the local backend."""
         if self.method == "estimate" or not tools:
             return None
         body = json.dumps(tools, sort_keys=True)
@@ -132,9 +146,43 @@ def estimate_tokens(text: str, model: ModelPrice) -> int:
     return max(round(n), 1)
 
 
-def image_tokens(width: int, height: int) -> int:
-    """Vision cost formula from the docs: tokens ~= (width * height) / 750."""
-    return max(round(width * height / 750), 1)
+def image_tokens(width: int, height: int, model: ModelPrice) -> int:
+    """Dimension estimate after model-specific resizing and 28px padding.
+
+    Claude 4.7+ uses the high-resolution tier; earlier models use standard.
+    Resize to the largest aspect-preserving dimensions whose padded edges and
+    patch count fit both limits, following the official reference algorithm:
+    https://platform.claude.com/docs/en/build-with-claude/vision-coordinates
+    This does not send image bytes to count_tokens or validate image uploads.
+    """
+    if width <= 0 or height <= 0:
+        raise ValueError("image dimensions must be positive")
+    max_edge, max_tokens = (2576, 4784) if model.new_tokenizer else (1568, 1568)
+
+    def patches(w: int, h: int) -> int:
+        return ((w + 27) // 28) * ((h + 27) // 28)
+
+    def fits(w: int, h: int) -> bool:
+        return (
+            ((w + 27) // 28) * 28 <= max_edge
+            and ((h + 27) // 28) * 28 <= max_edge
+            and patches(w, h) <= max_tokens
+        )
+
+    if fits(width, height):
+        return patches(width, height)
+    # Search the long edge; round the short edge just as Claude's documented
+    # resizing implementation does. Padding is captured by the patch count.
+    long, short = max(width, height), min(width, height)
+    aspect = long / short
+    lo, hi = 1, long
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if fits(mid, max(round(mid / aspect), 1)):
+            lo = mid
+        else:
+            hi = mid
+    return patches(lo, max(round(lo / aspect), 1))
 
 
 def text_digest(text: str) -> str:

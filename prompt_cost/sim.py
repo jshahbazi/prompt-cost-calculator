@@ -14,8 +14,9 @@ Claude prompt cache:
 * Writes are billed only for the tokens past the cache hit, up to the last
   breakpoint. Prefixes shorter than the model's minimum cacheable length are
   never written.
-* Everything the model generated (including thinking on models that keep it)
-  becomes input on the next request of the same conversation.
+* Generated text becomes input on the next request of the same conversation.
+  Thinking is retained during tool-result continuations. On older models it
+  is removed when ordinary user content is added, changing the cached prefix.
 
 Checked against ~49k consecutive request pairs in real Claude Code
 transcripts: in ~98% the next request read exactly the previous request's
@@ -53,6 +54,7 @@ class Segment:
     digest: str
     # Explicit cache_control marker after this segment (e.g. end of system).
     breakpoint_after: bool = False
+    kind: str = "text"
 
 
 @dataclass
@@ -67,6 +69,8 @@ class Request:
     web_searches: int = 0
     fresh_conversation: bool = False
     counted: bool = True  # False = synthetic warm-up, excluded from totals
+    tool_result_only: bool = False
+    thinking_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -216,6 +220,13 @@ class SimResult:
 
 
 @dataclass
+class PolicyComparison:
+    total: float
+    warnings: list[str]
+    cold_cache_total: float | None = None
+
+
+@dataclass
 class _Entry:
     tokens: int
     expires: float
@@ -231,7 +242,13 @@ def _fmt_secs(s: float) -> str:
     return f"{s // 3600}h{(s % 3600) // 60:02d}m"
 
 
-def simulate(prefix: list[Segment], requests: list[Request], settings: Settings) -> SimResult:
+def simulate(
+    prefix: list[Segment],
+    requests: list[Request],
+    settings: Settings,
+    *,
+    cold_cache: bool = False,
+) -> SimResult:
     errors = settings.validate()
     if errors:
         raise ValueError("; ".join(errors))
@@ -252,9 +269,13 @@ def simulate(prefix: list[Segment], requests: list[Request], settings: Settings)
     prev_end: float | None = None
     prev_start: float | None = None
 
-    for req in sorted(requests, key=lambda r: r.start):
+    for index, req in enumerate(sorted(requests, key=lambda r: r.start)):
         if req.fresh_conversation:
             history = []
+        if not model.keeps_prior_thinking and not req.tool_result_only and req.new_input:
+            history = [segment for segment in history if segment.kind != "thinking"]
+        if cold_cache:
+            cache.clear()
         segs = prefix + history + req.new_input
 
         # Running prefix identity + token count at each segment boundary.
@@ -263,6 +284,10 @@ def simulate(prefix: list[Segment], requests: list[Request], settings: Settings)
         h = hashlib.sha256()
         total = 0
         for seg in segs:
+            h.update(seg.kind.encode())
+            h.update(b"\x00")
+            h.update(str(seg.tokens).encode())
+            h.update(b"\x00")
             h.update(seg.digest.encode())
             h.update(b"\x00")
             total += seg.tokens
@@ -356,11 +381,23 @@ def simulate(prefix: list[Segment], requests: list[Request], settings: Settings)
             )
         )
 
-        carried = req.output_tokens - (0 if model.keeps_prior_thinking else req.thinking_tokens)
-        history = (
-            history
-            + req.new_input
-            + [Segment(f"{req.label}:assistant", carried, req.output_digest or f"out:{req.label}")]
+        history += req.new_input
+        if req.thinking_tokens:
+            history.append(
+                Segment(
+                    f"{req.label}:thinking",
+                    req.thinking_tokens,
+                    req.thinking_digest or f"thinking:{index}",
+                    kind="thinking",
+                )
+            )
+        history.append(
+            Segment(
+                f"{req.label}:assistant",
+                req.output_tokens - req.thinking_tokens,
+                req.output_digest or f"out:{index}",
+                kind="assistant",
+            )
         )
         prev_start, prev_end = req.start, req.start + req.duration
 
@@ -372,8 +409,10 @@ def simulate(prefix: list[Segment], requests: list[Request], settings: Settings)
     return SimResult(settings, rows, warnings)
 
 
-def what_if(prefix: list[Segment], requests: list[Request], settings: Settings) -> dict[str, float]:
-    """Total cost of the same traffic under alternative cache policies."""
+def policy_comparisons(
+    prefix: list[Segment], requests: list[Request], settings: Settings
+) -> dict[str, PolicyComparison]:
+    """Alternative totals with their assumptions and cache-miss comparisons."""
     variants = {
         "no caching": replace(settings, caching="none"),
         "5m TTL": replace(
@@ -385,4 +424,24 @@ def what_if(prefix: list[Segment], requests: list[Request], settings: Settings) 
     }
     if not settings.batch and not settings.fast:
         variants["batch (50% off)"] = replace(settings, batch=True)
-    return {name: simulate(prefix, requests, s).total("total") for name, s in variants.items()}
+    comparisons = {}
+    for name, variant in variants.items():
+        result = simulate(prefix, requests, variant)
+        cold_total = None
+        if variant.batch and variant.caching != "none":
+            result.warnings.append(
+                "Batch comparison reuses the supplied request timings; cache hits are an "
+                "optimistic timing assumption. The cold-cache total assumes every request "
+                "misses while retaining the selected cache-write policy."
+            )
+            cold_total = simulate(prefix, requests, variant, cold_cache=True).total("total")
+        comparisons[name] = PolicyComparison(result.total("total"), result.warnings, cold_total)
+    return comparisons
+
+
+def what_if(prefix: list[Segment], requests: list[Request], settings: Settings) -> dict[str, float]:
+    """Numeric alternative totals; use policy_comparisons for assumptions."""
+    return {
+        name: comparison.total
+        for name, comparison in policy_comparisons(prefix, requests, settings).items()
+    }

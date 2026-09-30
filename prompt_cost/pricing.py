@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 
 PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-PRICING_AS_OF = "2026-09-23"
+PRICING_AS_OF = "2026-09-30"
 
 CACHE_WRITE_MULT = {"5m": 1.25, "1h": 2.0}
 TTL_SECONDS = {"5m": 300.0, "1h": 3600.0}
@@ -196,6 +196,15 @@ MODELS: dict[str, ModelPrice] = {
             "claude-sonnet-5", "Claude Sonnet 5", 2, 10, tool_prompt_auto=354, tool_prompt_any=474
         ),
         ModelPrice(
+            "claude-sonnet-5-5",
+            "Claude Sonnet 5.5",
+            2,
+            10,
+            tool_prompt_auto=286,
+            min_cacheable=512,
+            notes=("forced tool_choice system prompt size not published; estimates use 406",),
+        ),
+        ModelPrice(
             "claude-sonnet-4-6",
             "Claude Sonnet 4.6",
             3,
@@ -267,7 +276,7 @@ VERTEX_PRICING_SOURCE = (
     "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
     "#anthropics-claude-models"
 )
-VERTEX_PRICING_AS_OF = "2026-09-23"
+VERTEX_PRICING_AS_OF = "2026-09-30"
 # Global = list price; every regional and multi-region endpoint is +10%.
 VERTEX_ENDPOINT_MULT = {
     "global": 1.0,
@@ -285,6 +294,7 @@ VERTEX_AVAILABILITY: dict[str, frozenset[str]] = {
     "claude-opus-5-5": _V5,
     "claude-opus-5": _V5,
     "claude-sonnet-5": _V5,
+    "claude-sonnet-5-5": _V5,
     "claude-fable-5-1": _V5,
     "claude-fable-5": _V5,
     "claude-opus-4-8": _V5,
@@ -306,7 +316,7 @@ VERTEX_LONG_CONTEXT_THRESHOLD = 200_000
 # global lists $2.50/$12.50 (the Opus 5 numbers) while its batch cache rows and
 # the US tab ($2.20 = 1.1 x $2.00) imply $2.00/$10.00. Priced as published.
 VERTEX_BATCH_OVERRIDES = {("claude-opus-5-5", "global"): (2.5, 12.5)}
-# Other page errata (verified cell by cell on VERTEX_PRICING_AS_OF), all priced
+# Other page errata (verified cell by cell on 2026-09-23), all priced
 # by the rule above rather than as printed: Fable 5 on "us" prints Input twice
 # and no Output (priced $55 = 1.1 x $50, as on "eu"); stray or mislabelled rows
 # under Sonnet 4.5/4.6 and Opus 4.5 duplicate values of neighbouring rows.
