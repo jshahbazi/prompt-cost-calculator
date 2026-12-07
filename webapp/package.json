@@ -1,0 +1,8 @@
+{
+  "name": "llmpromptcost-web",
+  "private": true,
+  "devDependencies": {
+    "cf": "latest",
+    "wrangler": "latest"
+  }
+}

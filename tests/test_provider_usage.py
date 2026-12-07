@@ -148,7 +148,7 @@ def test_bedrock_converse_input_excludes_both_cache_categories() -> None:
     assert result["tokens"]["input"] == 1600
     assert result["tokens"]["uncached"] == 100
     assert result["tokens"]["cache_write"] == 500
-    assert result["total"] == pytest.approx(0.0041)
+    assert result["total"] == pytest.approx(0.004)
     assert result["requests"][0]["schema"] == "bedrock_converse"
     assert result["complete"]
 
@@ -388,7 +388,7 @@ def test_reports_include_usage_and_price_provenance() -> None:
     row = result["requests"][0]
     assert row["pricing_source"].startswith("https://")
     assert row["source"].startswith("https://")
-    assert row["pricing_as_of"] == "2026-09-30"
+    assert row["pricing_as_of"] == "2026-12-07"
     assert row["region"] == "us-east-1"
 
 
@@ -869,7 +869,7 @@ def test_legacy_converse_cache_counter_aliases_are_priced_and_conflicts_rejected
     }
     result = price_recorded_usage(record, platform="bedrock")
     assert result["tokens"]["input"] == 1600
-    assert result["total"] == pytest.approx(0.0025)
+    assert result["total"] == pytest.approx(0.0024)
     record["usage"]["cacheReadInputTokens"] = 999
     with pytest.raises(ValueError, match="conflicting usage counters"):
         price_recorded_usage(record, platform="bedrock")

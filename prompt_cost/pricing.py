@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 
 PRICING_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-PRICING_AS_OF = "2026-09-30"
+PRICING_AS_OF = "2026-12-07"
 # Pre-output refusal billing categories, verified with the pricing snapshot:
 # https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback
 ANTHROPIC_BILLED_REFUSAL_CATEGORIES = frozenset(
@@ -44,6 +44,12 @@ class ModelPrice:
     tool_prompt_auto: int | None = None
     tool_prompt_any: int | None = None
     bash_tool_tokens: int | None = None
+    # First-party prompt-length tier (e.g. Claude Haiku 5.5): requests whose
+    # total input (cache reads and writes included) exceeds the threshold are
+    # billed at long_input/long_output for every token.
+    long_context_threshold: int | None = None
+    long_input: float | None = None
+    long_output: float | None = None
     min_cacheable: int = 1024
     # Claude 4.7+ tokenizer yields ~30% more tokens for the same text.
     new_tokenizer: bool = True
@@ -68,6 +74,28 @@ _UNPUBLISHED_TOOL_PROMPT = (
 MODELS: dict[str, ModelPrice] = {
     m.model_id: m
     for m in [
+        ModelPrice(
+            "claude-fable-5-2",
+            "Claude Fable 5.2",
+            8,
+            40,
+            cache_read_mult=0.025,
+            fast_input=16,
+            fast_output=80,
+            min_cacheable=512,
+            notes=(_UNPUBLISHED_TOOL_PROMPT,),
+        ),
+        ModelPrice(
+            "claude-mythos-5-2",
+            "Claude Mythos 5.2",
+            8,
+            40,
+            cache_read_mult=0.025,
+            fast_input=16,
+            fast_output=80,
+            min_cacheable=512,
+            notes=(_UNPUBLISHED_TOOL_PROMPT,),
+        ),
         ModelPrice(
             "claude-fable-5-1",
             "Claude Fable 5.1",
@@ -244,6 +272,21 @@ MODELS: dict[str, ModelPrice] = {
             keeps_prior_thinking=False,
         ),
         ModelPrice(
+            "claude-haiku-5-5",
+            "Claude Haiku 5.5",
+            0.1,
+            0.5,
+            tool_prompt_auto=286,
+            tool_prompt_any=406,
+            bash_tool_tokens=325,
+            # Prompts over 100K input tokens (cache reads/writes included) are
+            # billed at 5x: $0.50 input / $2.50 output per MTok.
+            long_context_threshold=100_000,
+            long_input=0.5,
+            long_output=2.5,
+            min_cacheable=512,
+        ),
+        ModelPrice(
             "claude-haiku-4-5",
             "Claude Haiku 4.5",
             1,
@@ -277,11 +320,8 @@ MODELS: dict[str, ModelPrice] = {
 # cache (1.25x / 2x / read) and batch (0.5x) multipliers -- the page rounds
 # some cells for display ($1.88 for $1.875). The exceptions are encoded below.
 PLATFORMS = ("anthropic", "vertex", "openai", "bedrock")
-VERTEX_PRICING_SOURCE = (
-    "https://cloud.google.com/gemini-enterprise-agent-platform/generative-ai/pricing"
-    "#anthropics-claude-models"
-)
-VERTEX_PRICING_AS_OF = "2026-09-30"
+VERTEX_PRICING_SOURCE = "https://cloud.google.com/model-garden/partner-models/pricing"
+VERTEX_PRICING_AS_OF = "2026-12-07"
 # Global = list price; every regional and multi-region endpoint is +10%.
 VERTEX_ENDPOINT_MULT = {
     "global": 1.0,
@@ -296,6 +336,7 @@ _V5 = frozenset({"global", "us", "eu"})
 _V45 = frozenset({"global", "us-east5", "europe-west1", "asia-southeast1"})
 # Model -> endpoints whose price table lists it.
 VERTEX_AVAILABILITY: dict[str, frozenset[str]] = {
+    "claude-fable-5-2": _V5,
     "claude-opus-5-5": _V5,
     "claude-opus-5": _V5,
     "claude-sonnet-5": _V5,
@@ -309,14 +350,20 @@ VERTEX_AVAILABILITY: dict[str, frozenset[str]] = {
     "claude-sonnet-4-6": _V45,
     "claude-sonnet-4-5": _V45,
     "claude-haiku-4-5": frozenset({"global", "us-east5", "europe-west1", "asia-east1"}),
+    "claude-haiku-5-5": frozenset({"global", "us", "eu", "europe-west1", "asia-southeast1"}),
 }
 # ">= 200K input tokens: all tokens (input and output) at long context rates."
 # (input, output) per MTok at the global endpoint; cache rates scale from input.
-VERTEX_LONG_CONTEXT = {"claude-sonnet-4-5": (6.0, 22.5)}
+VERTEX_LONG_CONTEXT = {
+    "claude-sonnet-4-5": (6.0, 22.5),
+    "claude-haiku-5-5": (0.5, 2.5),
+}
 # The column header says "> 200K" but the footnote says "longer than or equal
-# to 200K"; the footnote wins. The page prints no long-context batch rates, so
+# to 200K"; the footnote wins. Claude Haiku 5.5 has its own 100K band (also
+# "longer than or equal to"). The page prints no long-context batch rates, so
 # batch requests over the threshold are assumed to get 50% off the long rates.
 VERTEX_LONG_CONTEXT_THRESHOLD = 200_000
+VERTEX_LONG_CONTEXT_THRESHOLDS = {"claude-haiku-5-5": 100_000}
 # Batch input/output rates published out of line with the 50% rule. Opus 5.5
 # global lists $2.50/$12.50 (the Opus 5 numbers) while its batch cache rows and
 # the US tab ($2.20 = 1.1 x $2.00) imply $2.00/$10.00. Priced as published.
@@ -340,9 +387,9 @@ VERTEX_WEB_SEARCH_MODELS = frozenset(
 
 # --- OpenAI and Amazon Bedrock ---------------------------------------------
 OPENAI_PRICING_SOURCE = "https://developers.openai.com/api/docs/pricing"
-OPENAI_PRICING_AS_OF = "2026-09-30"
+OPENAI_PRICING_AS_OF = "2026-12-07"
 BEDROCK_PRICING_SOURCE = "https://aws.amazon.com/bedrock/pricing/"
-BEDROCK_PRICING_AS_OF = "2026-09-30"
+BEDROCK_PRICING_AS_OF = "2026-12-07"
 BEDROCK_MODEL_SOURCE = "https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html"
 BEDROCK_CACHE_SOURCE = "https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html"
 # The pricing-page placeholders were resolved against the September 30 USD
@@ -386,11 +433,14 @@ def _openai_rates(
 
 
 _OPENAI_STANDARD: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(8.0, 0.4, 10.0, 40.0),
+    "gpt-6.2-sol": _openai_rates(2.0, 0.1, 2.5, 10.0),
     "gpt-6-astra": _openai_rates(10.0, 1.0, 12.5, 50.0),
     "gpt-6.1-sol": _openai_rates(2.0, 0.1, 2.5, 10.0),
+    "gpt-6.1-terra": _openai_rates(1.0, 0.05, 1.25, 5.0),
     "gpt-6-luna": _openai_rates(0.1, 0.01, 0.125, 0.5),
     "gpt-6-sol": _openai_rates(2.0, 0.2, 2.5, 10.0),
-    "gpt-5.6-sol": _openai_rates(4.0, 0.4, 5.0, 20.0),
+    "gpt-5.6-sol": _openai_rates(5.0, 0.5, 6.25, 30.0),
     "gpt-5.6-terra": _openai_rates(2.0, 0.2, 2.5, 12.0),
     "gpt-5.6-luna": _openai_rates(0.2, 0.02, 0.25, 1.2),
     "gpt-5.5": _openai_rates(5.0, 0.5, None, 30.0),
@@ -423,11 +473,14 @@ _OPENAI_STANDARD: dict[str, ProviderRates] = {
 }
 
 _OPENAI_STANDARD_LONG: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(16.0, 0.8, 20.0, 60.0),
+    "gpt-6.2-sol": _openai_rates(4.0, 0.2, 5.0, 15.0),
     "gpt-6-astra": _openai_rates(20.0, 2.0, 25.0, 75.0),
     "gpt-6.1-sol": _openai_rates(4.0, 0.2, 5.0, 15.0),
+    "gpt-6.1-terra": _openai_rates(2.0, 0.1, 2.5, 7.5),
     "gpt-6-luna": _openai_rates(0.2, 0.02, 0.25, 0.75),
     "gpt-6-sol": _openai_rates(4.0, 0.4, 5.0, 15.0),
-    "gpt-5.6-sol": _openai_rates(8.0, 0.8, 10.0, 30.0),
+    "gpt-5.6-sol": _openai_rates(10.0, 1.0, 12.5, 45.0),
     "gpt-5.6-terra": _openai_rates(4.0, 0.4, 5.0, 18.0),
     "gpt-5.6-luna": _openai_rates(0.4, 0.04, 0.5, 1.8),
     "gpt-5.5": _openai_rates(10.0, 1.0, None, 45.0),
@@ -437,11 +490,14 @@ _OPENAI_STANDARD_LONG: dict[str, ProviderRates] = {
 }
 
 _OPENAI_BATCH: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(4.0, 0.2, 5.0, 20.0),
+    "gpt-6.2-sol": _openai_rates(1.0, 0.05, 1.25, 5.0),
     "gpt-6-astra": _openai_rates(5.0, 0.5, 6.25, 25.0),
     "gpt-6.1-sol": _openai_rates(1.0, 0.05, 1.25, 5.0),
+    "gpt-6.1-terra": _openai_rates(0.5, 0.025, 0.625, 2.5),
     "gpt-6-luna": _openai_rates(0.05, 0.005, 0.0625, 0.25),
     "gpt-6-sol": _openai_rates(1.0, 0.1, 1.25, 5.0),
-    "gpt-5.6-sol": _openai_rates(2.0, 0.2, 2.5, 10.0),
+    "gpt-5.6-sol": _openai_rates(2.5, 0.25, 3.125, 15.0),
     "gpt-5.6-terra": _openai_rates(1.0, 0.1, 1.25, 6.0),
     "gpt-5.6-luna": _openai_rates(0.1, 0.01, 0.125, 0.6),
     "gpt-5.5": _openai_rates(2.5, 0.25, None, 15.0),
@@ -472,11 +528,14 @@ _OPENAI_BATCH: dict[str, ProviderRates] = {
 }
 
 _OPENAI_BATCH_LONG: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(8.0, 0.4, 10.0, 30.0),
+    "gpt-6.2-sol": _openai_rates(2.0, 0.1, 2.5, 7.5),
     "gpt-6-astra": _openai_rates(10.0, 1.0, 12.5, 37.5),
     "gpt-6.1-sol": _openai_rates(2.0, 0.1, 2.5, 7.5),
+    "gpt-6.1-terra": _openai_rates(1.0, 0.05, 1.25, 3.75),
     "gpt-6-luna": _openai_rates(0.1, 0.01, 0.125, 0.375),
     "gpt-6-sol": _openai_rates(2.0, 0.2, 2.5, 7.5),
-    "gpt-5.6-sol": _openai_rates(4.0, 0.4, 5.0, 15.0),
+    "gpt-5.6-sol": _openai_rates(5.0, 0.5, 6.25, 22.5),
     "gpt-5.6-terra": _openai_rates(2.0, 0.2, 2.5, 9.0),
     "gpt-5.6-luna": _openai_rates(0.2, 0.02, 0.25, 0.9),
     "gpt-5.5": _openai_rates(5.0, 0.5, None, 22.5),
@@ -485,11 +544,14 @@ _OPENAI_BATCH_LONG: dict[str, ProviderRates] = {
 }
 
 _OPENAI_FAST: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(16.0, 0.8, 20.0, 80.0),
+    "gpt-6.2-sol": _openai_rates(4.0, 0.2, 5.0, 20.0),
     "gpt-6-astra": _openai_rates(20.0, 2.0, 25.0, 100.0),
     "gpt-6.1-sol": _openai_rates(4.0, 0.2, 5.0, 20.0),
+    "gpt-6.1-terra": _openai_rates(2.0, 0.1, 2.5, 10.0),
     "gpt-6-luna": _openai_rates(0.2, 0.02, 0.25, 1.0),
     "gpt-6-sol": _openai_rates(4.0, 0.4, 5.0, 20.0),
-    "gpt-5.6-sol": _openai_rates(8.0, 0.8, 10.0, 40.0),
+    "gpt-5.6-sol": _openai_rates(10.0, 1.0, 12.5, 60.0),
     "gpt-5.6-terra": _openai_rates(4.0, 0.4, 5.0, 24.0),
     "gpt-5.6-luna": _openai_rates(0.4, 0.04, 0.5, 2.4),
     "gpt-5.5": _openai_rates(12.5, 1.25, None, 75.0),
@@ -511,11 +573,14 @@ _OPENAI_FAST: dict[str, ProviderRates] = {
 }
 
 _OPENAI_FAST_LONG: dict[str, ProviderRates] = {
+    "gpt-6.2-astra": _openai_rates(32.0, 1.6, 40.0, 120.0),
+    "gpt-6.2-sol": _openai_rates(8.0, 0.4, 10.0, 30.0),
     "gpt-6-astra": _openai_rates(40.0, 4.0, 50.0, 150.0),
     "gpt-6.1-sol": _openai_rates(8.0, 0.4, 10.0, 30.0),
+    "gpt-6.1-terra": _openai_rates(4.0, 0.2, 5.0, 15.0),
     "gpt-6-luna": _openai_rates(0.4, 0.04, 0.5, 1.5),
     "gpt-6-sol": _openai_rates(8.0, 0.8, 10.0, 30.0),
-    "gpt-5.6-sol": _openai_rates(16.0, 1.6, 20.0, 60.0),
+    "gpt-5.6-sol": _openai_rates(20.0, 2.0, 25.0, 90.0),
     "gpt-5.6-terra": _openai_rates(8.0, 0.8, 10.0, 36.0),
     "gpt-5.6-luna": _openai_rates(0.8, 0.08, 1.0, 3.6),
 }
@@ -572,7 +637,10 @@ _EAST = frozenset({"us-east-1", "us-east-2"})
 # routes have independently published rows. A model available on AWS can still
 # lack an audited price for a particular route; that route is rejected.
 _BEDROCK_CLAUDE_GLOBAL = {
-    "claude-sonnet-5-5": (2.0, 10.0, 2.5, 4.0, 0.2),
+    "claude-fable-5-2": (8.0, 40.0, 10.0, 16.0, 0.2),
+    "claude-mythos-5-2": (8.0, 40.0, 10.0, 16.0, 0.2),
+    "claude-haiku-5-5": (0.1, 0.5, 0.125, 0.2, 0.01),
+    "claude-sonnet-5-5": (2.0, 10.0, 2.5, 4.0, 0.1),
     "claude-opus-5-5": (4.0, 20.0, 5.0, 8.0, 0.2),
     "claude-sonnet-4-6": (3.0, 15.0, 3.75, 6.0, 0.3),
     "claude-opus-4-6": (5.0, 25.0, 6.25, 10.0, 0.5),
@@ -582,7 +650,10 @@ _BEDROCK_CLAUDE_GLOBAL = {
     "claude-sonnet-4-0": (3.0, 15.0, 3.75, None, 0.3),
 }
 _BEDROCK_CLAUDE_GEO = {
-    "claude-sonnet-5-5": (2.2, 11.0, 2.75, 4.4, 0.22),
+    "claude-fable-5-2": (8.8, 44.0, 11.0, 17.6, 0.22),
+    "claude-mythos-5-2": (8.8, 44.0, 11.0, 17.6, 0.22),
+    "claude-haiku-5-5": (0.11, 0.55, 0.1375, 0.22, 0.011),
+    "claude-sonnet-5-5": (2.2, 11.0, 2.75, 4.4, 0.11),
     "claude-opus-5-5": (4.4, 22.0, 5.5, 8.8, 0.22),
     "claude-fable-5-1": (11.0, 55.0, 13.75, 22.0, 0.275),
     "claude-mythos-5-1": (11.0, 55.0, 13.75, 22.0, 0.275),
@@ -609,6 +680,9 @@ for _key in _BEDROCK_CLAUDE_GEO:
     if _key not in {"claude-sonnet-5-5", "claude-mythos-5"}:
         BEDROCK_AVAILABILITY.setdefault(_key, {})["us"] = BEDROCK_REGIONS
 for _key in (
+    "claude-fable-5-2",
+    "claude-mythos-5-2",
+    "claude-haiku-5-5",
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
@@ -681,6 +755,11 @@ _BEDROCK_UNPRICED_LONG = frozenset(
         "claude-opus-4-6",
     }
 )
+# Long-context rows published by AWS, applied whole-request past the threshold
+# (assumption; the price file does not state the billing rule). Global rates;
+# other routes are 1.1x.
+_BEDROCK_LONG_CONTEXT = {"claude-haiku-5-5": (0.5, 2.5, 0.625, 1.0, 0.05)}
+_BEDROCK_LONG_CONTEXT_THRESHOLD = 100_000
 
 
 def _scaled_rates(rates: ProviderRates, multiplier: float) -> ProviderRates:
@@ -767,6 +846,12 @@ def provider_rates(
         )
     raw = (_BEDROCK_CLAUDE_GLOBAL if endpoint == "global" else _BEDROCK_CLAUDE_GEO)[key]
     input_rate, output_rate, write_5m, write_1h, read = raw
+    long = _BEDROCK_LONG_CONTEXT.get(key)
+    if long and total_input > _BEDROCK_LONG_CONTEXT_THRESHOLD:
+        route_mult = 1.0 if endpoint == "global" else 1.1
+        input_rate, output_rate, write_5m, write_1h, read = (
+            value * route_mult for value in long
+        )
     if batch:
         if key not in _BEDROCK_CLAUDE_BATCH or endpoint == "regional":
             # The legacy Haiku single-region batch API is available in Oregon.
@@ -807,6 +892,16 @@ def pricing_source(platform: str) -> str:
         "vertex": VERTEX_PRICING_SOURCE,
         "openai": OPENAI_PRICING_SOURCE,
         "bedrock": BEDROCK_PRICING_SOURCE,
+    }[platform]
+
+
+def pricing_as_of(platform: str) -> str:
+    """Snapshot date of the price book used for ``platform``."""
+    return {
+        "anthropic": PRICING_AS_OF,
+        "vertex": VERTEX_PRICING_AS_OF,
+        "openai": OPENAI_PRICING_AS_OF,
+        "bedrock": BEDROCK_PRICING_AS_OF,
     }[platform]
 
 

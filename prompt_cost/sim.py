@@ -41,6 +41,7 @@ from .pricing import (
     VERTEX_ENDPOINT_MULT,
     VERTEX_LONG_CONTEXT,
     VERTEX_LONG_CONTEXT_THRESHOLD,
+    VERTEX_LONG_CONTEXT_THRESHOLDS,
     WEB_SEARCH_USD,
     ModelPrice,
     cache_policy,
@@ -156,6 +157,8 @@ def price_usage(
 
     First-party: cache multipliers apply on top of fast-mode base rates, then
     data residency (1.1x) and batch (0.5x) apply to every token category.
+    Models with a prompt-length tier (Claude Haiku 5.5) switch to the long
+    rates once total input, cache categories included, passes the threshold.
     Vertex: the same multipliers on Vertex list prices, times the endpoint
     multiplier, plus Vertex's long-context and published batch exceptions.
     """
@@ -200,13 +203,24 @@ def price_usage(
         raise ValueError("Claude cache writes require a 5m or 1h TTL")
     base_in = model.fast_input if fast and model.fast_input else model.input
     base_out = model.fast_output if fast and model.fast_output else model.output
+    total_in = uncached + write_5m + write_1h + read + write
+    if (
+        platform == "anthropic"
+        and model.long_context_threshold is not None
+        and total_in > model.long_context_threshold
+        and model.long_input is not None
+        and model.long_output is not None
+    ):
+        base_in, base_out = model.long_input, model.long_output
     regional_mult = 1.0
     batch_in = batch_out = None
     if platform == "vertex":
         regional_mult = VERTEX_ENDPOINT_MULT.get(endpoint, 1.0)
-        total_in = uncached + write_5m + write_1h + read
         long_rates = VERTEX_LONG_CONTEXT.get(model.model_id)
-        if long_rates and total_in >= VERTEX_LONG_CONTEXT_THRESHOLD:
+        threshold = VERTEX_LONG_CONTEXT_THRESHOLDS.get(
+            model.model_id, VERTEX_LONG_CONTEXT_THRESHOLD
+        )
+        if long_rates and total_in >= threshold:
             base_in, base_out = long_rates
         override = VERTEX_BATCH_OVERRIDES.get((model.model_id, endpoint))
         if batch and override:
@@ -266,8 +280,8 @@ def unit_rates(model: ModelPrice, settings: Settings) -> dict[str, float | None]
             **tokens,
         )["total"]
 
-    # Measure at 100K tokens (below any long-context threshold), report per MTok.
-    n, scale = 100_000, 10
+    # Measure at 50K tokens (below every long-context threshold), report per MTok.
+    n, scale = 50_000, 20
     return {
         "input": rate(uncached=n) * scale,
         "5m-write": rate(write_5m=n) * scale,

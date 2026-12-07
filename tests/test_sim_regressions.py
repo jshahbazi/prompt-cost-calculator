@@ -211,3 +211,38 @@ def test_direct_segment_digest_does_not_hide_token_or_block_changes(
     rows = simulate([], loaded.requests, Settings(loaded.settings.model)).rows
     assert rows[1].cache_read == 0
     assert rows[1].cache_write == rows[1].total_input
+
+
+def test_haiku_5_5_prompt_length_pricing_boundary() -> None:
+    model = resolve_model("claude-haiku-5-5")
+    # "over 100,000 tokens": exactly 100K stays at the short-context rates.
+    assert price_usage(model, uncached=100_000)["input"] == pytest.approx(0.01)
+    assert price_usage(model, uncached=100_001)["input"] == pytest.approx(0.0500005)
+    # Cache reads and writes count toward the prompt length.
+    mixed = price_usage(model, uncached=60_000, read=40_001)
+    assert mixed["input"] == pytest.approx(0.03)
+    assert mixed["cache_read"] == pytest.approx(0.00200005)
+    # Every category uses the long rates, with the usual modifiers on top.
+    assert price_usage(model, write_1h=100_001)["cache_write"] == pytest.approx(0.100001)
+    assert price_usage(model, uncached=100_001, batch=True)["input"] == pytest.approx(0.02500025)
+    assert price_usage(model, uncached=100_001, geo_us=True)["input"] == pytest.approx(
+        0.05500055
+    )
+    assert price_usage(model, uncached=100_001, output=1_000_000)["output"] == pytest.approx(
+        2.5
+    )
+
+
+def test_vertex_haiku_5_5_prompt_band() -> None:
+    model = resolve_model("claude-haiku-5-5")
+    # Vertex uses ">= 100K" (the first-party rule is "> 100K").
+    assert price_usage(model, platform="vertex", uncached=99_999)["input"] == pytest.approx(
+        0.0099999
+    )
+    assert price_usage(model, platform="vertex", uncached=100_000)["input"] == pytest.approx(0.05)
+    assert price_usage(
+        model, platform="vertex", endpoint="us", uncached=100_000
+    )["input"] == pytest.approx(0.055)
+    assert price_usage(model, platform="vertex", uncached=100_000, batch=True)[
+        "input"
+    ] == pytest.approx(0.025)

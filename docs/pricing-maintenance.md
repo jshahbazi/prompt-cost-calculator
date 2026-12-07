@@ -135,6 +135,8 @@ For a new Claude model, add an explicit `ModelPrice` entry and audit every relev
 
 - `input`, `output`, `cache_read_mult`, `fast_input`, and `fast_output`.
 - `geo_supported`, `min_cacheable`, `new_tokenizer`, and `keeps_prior_thinking`.
+- `long_context_threshold`, `long_input`, and `long_output` for a first-party prompt-length tier
+  (Claude Haiku 5.5 over 100K input tokens); the threshold is strict and counts every input category.
 - `tool_prompt_auto`, `tool_prompt_any`, `bash_tool_tokens`, `provider`, and `notes`.
 
 Several dataclass defaults enable behavior. Copying an entry or accepting defaults without evidence

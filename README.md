@@ -138,7 +138,9 @@ On Vertex:
 ## What goes into the cost
 
 - **Input by type:** uncached input at the base rate, 5m cache writes at 1.25x, 1h cache writes at 2x, and cache
-  reads at 0.1x (0.05x on Opus 5.5, 0.025x on Fable/Mythos 5.1).
+  reads at 0.1x (0.05x on Opus 5.5, 0.025x on Fable/Mythos 5.1+).
+- **Prompt-length tiers:** Claude Haiku 5.5 prices a request whose prompt is over 100K input tokens (cache reads
+  and writes count) at 5x: $0.50 input / $2.50 output per MTok. Batch and data-residency modifiers apply on top.
 - **Output:** thinking tokens are billed as output. On models that keep prior-turn thinking blocks (Opus 4.5+,
   Sonnet 4.6+, Fable/Mythos), those thinking tokens are billed again as input on later turns. Earlier models
   retain thinking through tool-result continuations; ordinary user input then removes all prior thinking

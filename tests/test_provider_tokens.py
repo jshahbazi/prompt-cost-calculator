@@ -110,7 +110,7 @@ def test_explicit_openai_platform_is_not_clobbered_by_gpt_oss() -> None:
     "model, input_rate, output_rate",
     [
         ("anthropic.claude-haiku-4-5-20251001-v1:0", 1.1, 5.5),
-        ("openai.gpt-5.6-sol", 4.4, 22),
+        ("openai.gpt-5.6-sol", 5.5, 33),
     ],
 )
 def test_bare_bedrock_ids_use_in_region_prices(

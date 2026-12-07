@@ -24,15 +24,21 @@ def test_openai_modern_standard_cached_write_and_long_context_boundary():
     assert provider_rates(model, "openai", fast=True, total_input=272_001) == ProviderRates(
         8, 30, 0.4, 10
     )
+    sol = resolve_model("gpt-5.6-sol")
+    assert provider_rates(sol, "openai") == ProviderRates(5, 30, 0.5, 6.25)
+    assert provider_rates(sol, "openai", total_input=272_001) == ProviderRates(10, 45, 1, 12.5)
 
 
 @pytest.mark.parametrize(
     "model_id, rates",
     [
+        ("gpt-6.2-astra", ProviderRates(8, 40, 0.4, 10)),
+        ("gpt-6.2-sol", ProviderRates(2, 10, 0.1, 2.5)),
+        ("gpt-6.1-terra", ProviderRates(1, 5, 0.05, 1.25)),
         ("gpt-6-astra", ProviderRates(10, 50, 1, 12.5)),
         ("gpt-6-luna", ProviderRates(0.1, 0.5, 0.01, 0.125)),
         ("gpt-6-sol", ProviderRates(2, 10, 0.2, 2.5)),
-        ("gpt-5.6-sol", ProviderRates(4, 20, 0.4, 5)),
+        ("gpt-5.6-sol", ProviderRates(5, 30, 0.5, 6.25)),
         ("gpt-5.6-terra", ProviderRates(2, 12, 0.2, 2.5)),
         ("gpt-5.6-luna", ProviderRates(0.2, 1.2, 0.02, 0.25)),
         ("gpt-5.5", ProviderRates(5, 30, 0.5, None)),
@@ -146,12 +152,12 @@ def test_bedrock_long_context_with_missing_price_data_is_rejected():
 def test_bedrock_openai_routes_and_full_request_long_context():
     model = resolve_model("gpt-5.6-sol")
     global_rates = provider_rates(model, "bedrock", "global", total_input=272_001)
-    assert global_rates == ProviderRates(8, 30, 0.8, 10)
+    assert global_rates == ProviderRates(10, 45, 1, 12.5)
     us_rates = provider_rates(model, "bedrock", "us", total_input=272_001)
-    assert us_rates.input == pytest.approx(8.8)
-    assert us_rates.output == pytest.approx(33)
-    assert us_rates.cache_read == pytest.approx(0.88)
-    assert us_rates.cache_write == pytest.approx(11)
+    assert us_rates.input == pytest.approx(11)
+    assert us_rates.output == pytest.approx(49.5)
+    assert us_rates.cache_read == pytest.approx(1.1)
+    assert us_rates.cache_write == pytest.approx(13.75)
     with pytest.raises(ValueError, match="batch inference"):
         provider_rates(model, "bedrock", batch=True)
 
@@ -214,3 +220,69 @@ def test_default_models_and_route_extraction():
     assert model_endpoint("us.openai.gpt-6-sol") == "us"
     assert model_endpoint("apac.anthropic.claude-sonnet-4-20250514-v1:0") == "apac"
     assert model_endpoint("gpt-6-sol") is None
+
+
+def test_latest_claude_models_are_catalogued():
+    anthropic_ids = {model.model_id for model in platform_models("anthropic")}
+    assert {"claude-fable-5-2", "claude-mythos-5-2", "claude-haiku-5-5"} <= anthropic_ids
+    fable = resolve_model("claude-fable-5-2")
+    assert (
+        fable.input,
+        fable.output,
+        fable.cache_read,
+        fable.fast_input,
+        fable.fast_output,
+    ) == (8, 40, 0.2, 16, 80)
+    assert fable.min_cacheable == 512
+    mythos = resolve_model("claude-mythos-5-2")
+    assert (mythos.input, mythos.output, mythos.cache_read) == (8, 40, 0.2)
+    haiku = resolve_model("claude-haiku-5-5")
+    assert (haiku.input, haiku.output) == (0.1, 0.5)
+    assert haiku.cache_read == pytest.approx(0.01)
+    assert (haiku.long_context_threshold, haiku.long_input, haiku.long_output) == (
+        100_000,
+        0.5,
+        2.5,
+    )
+    assert haiku.min_cacheable == 512
+    assert haiku.keeps_prior_thinking
+
+
+def test_vertex_latest_models_and_prompt_bands():
+    global_ids = {model.model_id for model in platform_models("vertex", "global")}
+    assert {"claude-fable-5-2", "claude-haiku-5-5"} <= global_ids
+    europe = {model.model_id for model in platform_models("vertex", "europe-west1")}
+    assert "claude-haiku-5-5" in europe
+    assert "claude-haiku-5-5" not in {
+        model.model_id for model in platform_models("vertex", "asia-east1")
+    }
+
+
+def test_bedrock_latest_claude_models_and_haiku_long_context():
+    fable = resolve_model("claude-fable-5-2")
+    assert provider_rates(fable, "bedrock", "global") == ProviderRates(
+        8, 40, 0.2, None, 10, 16
+    )
+    assert provider_rates(fable, "bedrock", "us") == ProviderRates(
+        8.8, 44, 0.22, None, 11, 17.6
+    )
+    haiku = resolve_model("claude-haiku-5-5")
+    assert provider_rates(haiku, "bedrock", "global") == ProviderRates(
+        0.1, 0.5, 0.01, None, 0.125, 0.2
+    )
+    # AWS publishes long-context SKUs at 5x; the trigger is > 100K (assumed).
+    assert provider_rates(haiku, "bedrock", "global", total_input=100_000).input == 0.1
+    long = provider_rates(haiku, "bedrock", "global", total_input=100_001)
+    assert long == ProviderRates(0.5, 2.5, 0.05, None, 0.625, 1.0)
+    assert provider_rates(haiku, "bedrock", "regional", total_input=100_001).input == (
+        pytest.approx(0.55)
+    )
+
+
+def test_bedrock_sonnet_55_cache_read_reduction():
+    from prompt_cost.pricing import _BEDROCK_CLAUDE_GEO
+
+    model = resolve_model("claude-sonnet-5-5")
+    assert provider_rates(model, "bedrock", "global").cache_read == 0.1
+    # The in-region row is published (50% cut) but no route uses it today.
+    assert _BEDROCK_CLAUDE_GEO["claude-sonnet-5-5"][4] == pytest.approx(0.11)

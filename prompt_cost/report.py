@@ -8,10 +8,7 @@ from datetime import datetime
 from typing import Any
 
 from .pricing import (
-    BEDROCK_PRICING_AS_OF,
-    OPENAI_PRICING_AS_OF,
-    PRICING_AS_OF,
-    VERTEX_PRICING_AS_OF,
+    pricing_as_of,
     pricing_source,
 )
 from .sim import PolicyComparison, Settings, SimResult, _fmt_secs, unit_rates
@@ -45,13 +42,7 @@ def _when(ts: float) -> str:
 
 
 def _source(platform: str) -> str:
-    date = {
-        "anthropic": PRICING_AS_OF,
-        "vertex": VERTEX_PRICING_AS_OF,
-        "openai": OPENAI_PRICING_AS_OF,
-        "bedrock": BEDROCK_PRICING_AS_OF,
-    }[platform]
-    return f"{pricing_source(platform)} (as of {date})"
+    return f"{pricing_source(platform)} (as of {pricing_as_of(platform)})"
 
 
 def _rates(settings: Settings) -> str:

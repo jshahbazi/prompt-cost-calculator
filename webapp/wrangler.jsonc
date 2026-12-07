@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "llmpromptcost",
+  "main": "src/entry.py",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["python_workers"],
+  "observability": {
+    "enabled": true
+  },
+  "routes": [
+    {
+      "pattern": "llmpromptcost.site",
+      "custom_domain": true
+    }
+  ]
+}

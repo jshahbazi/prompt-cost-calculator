@@ -1,0 +1,11 @@
+.venv/
+.venv-workers/
+.tools/
+.wrangler/
+node_modules/
+.cloudflare/
+python_modules/
+pylock.toml
+src/prompt_cost/
+__pycache__/
+.pytest_cache/

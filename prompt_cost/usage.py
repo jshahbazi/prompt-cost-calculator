@@ -17,11 +17,11 @@ from typing import Any
 
 from .pricing import (
     ANTHROPIC_BILLED_REFUSAL_CATEGORIES,
-    PRICING_AS_OF,
     ModelPrice,
     cache_policy,
     model_endpoint,
     platform_problems,
+    pricing_as_of,
     pricing_source,
     provider_rates,
     resolve_model,
@@ -695,7 +695,7 @@ def price_recorded_usage(
                 "schema": usage.schema,
                 "source": _SCHEMA_SOURCES[usage.schema],
                 "pricing_source": pricing_source(platform),
-                "pricing_as_of": PRICING_AS_OF,
+                "pricing_as_of": pricing_as_of(platform),
                 "tokens": usage.tokens,
                 "cost": cost,
                 "warnings": usage.warnings,
@@ -740,9 +740,17 @@ def load_usage(
     batch: bool = False,
     fast: bool = False,
     ttl: str | None = None,
+    content: str | None = None,
 ) -> dict[str, Any]:
-    """Read JSON or JSONL recorded usage, with ``None`` reading standard input."""
-    text = path.read_text(encoding="utf-8") if path is not None else sys.stdin.read()
+    """Read JSON or JSONL recorded usage.
+
+    ``content`` supplies the records directly (for a web request); otherwise
+    ``path`` is read, with ``None`` reading standard input.
+    """
+    if content is not None:
+        text = content
+    else:
+        text = path.read_text(encoding="utf-8") if path is not None else sys.stdin.read()
     if not text.strip():
         raise ValueError("no usage records supplied")
     try:
@@ -767,5 +775,7 @@ def load_usage(
         fast=fast,
         ttl=ttl,
     )
-    result["path"] = str(path) if path is not None else "stdin"
+    result["path"] = (
+        "request" if content is not None else str(path) if path is not None else "stdin"
+    )
     return result

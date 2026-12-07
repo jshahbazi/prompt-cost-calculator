@@ -22,8 +22,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from .pricing import (
     TEXT_EDITOR_TOOL_TOKENS,
     ModelPrice,
@@ -347,6 +345,8 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
 
 
 def load_file(path: Path, overrides: dict[str, Any] | None = None) -> Loaded:
+    import yaml
+
     spec = yaml.safe_load(path.read_text())
     if not isinstance(spec, dict):
         raise ValueError(f"{path}: expected a mapping at the top level")
