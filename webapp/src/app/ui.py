@@ -47,6 +47,12 @@ INDEX_HTML = r"""<!doctype html>
   footer { max-width:980px; margin:0 auto; padding:0 20px 40px; font-size:13px; opacity:.7; }
   code { font-size:.95em; }
   .hint { font-size:12.5px; opacity:.65; margin-top:6px; }
+  #c-prompt { min-height:220px; }
+  #compare-status { margin:0 0 14px; }
+  #compare-status:empty { margin:0; }
+  #compare-table small { display:block; opacity:.75; }
+  #compare-table .total-cost { font-weight:700; }
+  #compare-table .unavailable { text-align:left; white-space:normal; min-width:160px; }
 </style>
 </head>
 <body>
@@ -58,6 +64,7 @@ INDEX_HTML = r"""<!doctype html>
 <main>
   <nav role="tablist">
     <button role="tab" aria-selected="true" data-tab="estimate">Estimate</button>
+    <button role="tab" aria-selected="false" aria-controls="compare" data-tab="compare" id="compare-tab">Compare</button>
     <button role="tab" aria-selected="false" data-tab="usage">Recorded usage</button>
     <button role="tab" aria-selected="false" data-tab="models">Price table</button>
   </nav>
@@ -112,6 +119,40 @@ INDEX_HTML = r"""<!doctype html>
     <pre id="estimate-out" hidden></pre>
   </section>
 
+  <section id="compare" role="tabpanel" aria-labelledby="compare-tab">
+    <form class="card" id="compare-form">
+      <div class="grid">
+        <div><label for="c-input-mode">Input method</label>
+          <select id="c-input-mode"><option value="text">Paste prompt</option>
+            <option value="tokens">Known token count</option></select></div>
+        <div><label for="c-output-tokens">Output tokens</label>
+          <input id="c-output-tokens" type="number" min="0" step="1" value="500" required></div>
+        <div class="wide" id="c-prompt-field"><label for="c-prompt">Prompt</label>
+          <textarea id="c-prompt" placeholder="Paste the prompt you want to compare."
+            aria-describedby="c-prompt-note" required></textarea>
+          <div class="hint" id="c-prompt-note">Your prompt stays in the browser. Only its character count is sent.</div>
+        </div>
+        <div class="wide" id="c-input-tokens-field" hidden><label for="c-input-tokens">Input tokens</label>
+          <input id="c-input-tokens" type="number" min="1" step="1" disabled></div>
+      </div>
+      <div class="row">
+        <button class="go" id="c-submit" type="submit">Compare costs</button>
+        <label><input type="checkbox" id="c-cache" aria-describedby="c-cache-note"> Assume a cache hit</label>
+      </div>
+      <p class="hint" id="c-cache-note">A cache hit assumes the identical full prompt is already cached. Cache writes and storage are billed separately where applicable.</p>
+    </form>
+    <p id="compare-status" role="status" aria-live="polite"></p>
+    <div class="card scroll" id="compare-results" hidden>
+      <table id="compare-table">
+        <caption id="compare-caption">Cost per request (USD)</caption>
+        <thead><tr><th scope="col">Provider and model</th><th scope="col">Input tokens</th>
+          <th scope="col" id="c-input-heading">Input cost</th><th scope="col">Output cost</th>
+          <th scope="col">Total</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+
   <section id="usage">
     <form class="card" id="usage-form">
       <div class="grid">
@@ -155,7 +196,7 @@ INDEX_HTML = r"""<!doctype html>
   </section>
 </main>
 <footer>
-  JSON API for agents: <code>POST /api/estimate</code>, <code>POST /api/usage</code>,
+  JSON API for agents: <code>POST /api/estimate</code>, <code>POST /api/compare</code>, <code>POST /api/usage</code>,
   <code>POST /api/session</code>, <code>GET /api/models</code>.
   Docs: <a href="/llms.txt">llms.txt</a> &middot; <a href="/openapi.json">OpenAPI</a> &middot;
   <a href="/api">service descriptor</a>. Prices are USD per million tokens.
@@ -242,6 +283,108 @@ function addRateRow(body, model, inputBand, rates) {
     .forEach((value) => { row.insertCell().textContent = value == null ? '—' : unitPrice.format(value); });
   row.insertCell().textContent = model.min_cacheable ? tokenCount.format(model.min_cacheable) : '—';
 }
+
+let comparison = null;
+
+function renderComparison() {
+  if (!comparison) return;
+  const cached = $('c-cache').checked;
+  const costKey = cached ? 'cached_cost' : 'uncached_cost';
+  const rows = [...comparison.rows].sort((a, b) =>
+    (a[costKey]?.total ?? Infinity) - (b[costKey]?.total ?? Infinity)
+  );
+  const body = $('compare-table').querySelector('tbody');
+  body.replaceChildren();
+  $('c-input-heading').textContent = cached ? 'Cache read cost' : 'Input cost';
+  $('compare-caption').textContent =
+    `${cached ? 'Warm cache' : 'Uncached input'} · Cost per request (USD)`;
+
+  for (const model of rows) {
+    const row = body.insertRow();
+    const heading = document.createElement('th');
+    heading.scope = 'row';
+    heading.textContent = model.name;
+    const details = document.createElement('small');
+    details.textContent = [model.platform_name, model.long_context && 'Long-context tier']
+      .filter(Boolean).join(' · ');
+    heading.appendChild(details);
+    row.appendChild(heading);
+    row.insertCell().textContent = tokenCount.format(model.input_tokens);
+    const cost = model[costKey];
+    if (!cost) {
+      const note = row.insertCell();
+      note.colSpan = 3;
+      note.className = 'unavailable';
+      note.textContent = model.unavailable_reason || model.cache_unavailable_reason || 'Unavailable';
+      continue;
+    }
+    row.insertCell().textContent = unitPrice.format(cost.input + cost.cache_read);
+    row.insertCell().textContent = unitPrice.format(cost.output);
+    const total = row.insertCell();
+    total.className = 'total-cost';
+    total.textContent = unitPrice.format(cost.total);
+  }
+  const counts = comparison.input_is_estimated
+    ? 'Input token counts are estimated per model.'
+    : 'Every model uses the supplied input token count.';
+  const available = rows.filter((row) => row[costKey]).length;
+  $('compare-status').textContent = `${available} of ${rows.length} estimates available. ${counts}`;
+  $('compare-results').hidden = false;
+}
+
+$('c-input-mode').addEventListener('change', () => {
+  const useCount = $('c-input-mode').value === 'tokens';
+  $('c-prompt-field').hidden = useCount;
+  $('c-prompt').disabled = useCount;
+  $('c-prompt').required = !useCount;
+  $('c-input-tokens-field').hidden = !useCount;
+  $('c-input-tokens').disabled = !useCount;
+  $('c-input-tokens').required = useCount;
+});
+
+$('c-cache').addEventListener('change', renderComparison);
+
+$('compare-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const button = $('c-submit');
+  if (button.disabled) return;
+  const status = $('compare-status');
+  comparison = null;
+  $('compare-results').hidden = true;
+  let prompt;
+  if ($('c-input-mode').value === 'tokens') {
+    const tokens = num('c-input-tokens');
+    if (!Number.isSafeInteger(tokens) || tokens < 1) {
+      status.textContent = 'Enter a positive whole number of input tokens.';
+      return;
+    }
+    prompt = { tokens };
+  } else {
+    const text = $('c-prompt').value;
+    if (!text.trim()) {
+      status.textContent = 'Paste a prompt to compare.';
+      return;
+    }
+    let characters = 0;
+    for (const character of text) characters++;
+    prompt = { characters };
+  }
+  status.textContent = 'Comparing costs…';
+  button.disabled = true;
+  try {
+    const data = await api('/api/compare', { prompt, output_tokens: num('c-output-tokens') });
+    if (!data.ok) {
+      status.textContent = data.error?.message || 'Could not compare costs.';
+      return;
+    }
+    comparison = data;
+    renderComparison();
+  } catch {
+    status.textContent = 'Could not compare costs. Try again.';
+  } finally {
+    button.disabled = false;
+  }
+});
 
 $('e-platform').addEventListener('change', () => loadModels($('e-model'), $('e-platform').value));
 $('m-platform').addEventListener('change', loadTable);
@@ -366,6 +509,15 @@ Example:
 
 Returns the per-request cost breakdown, totals, warnings, and what_if
 alternative totals (cache TTLs, batch, cold cache).
+
+## POST /api/compare
+
+Compare standard token prices across supported providers. Supply a literal
+prompt, {"characters": N} (Unicode code points), or {"tokens": N} and an
+output_tokens budget. Text and character counts use approximate model-specific
+token counts. Each model has an uncached cost and, when
+available, a warm-cache cost assuming the entire input is already cached.
+Cache writes and storage are separate.
 
 ## POST /api/session
 

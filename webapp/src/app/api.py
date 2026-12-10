@@ -23,6 +23,7 @@ from prompt_cost.scenario import load, parse_duration
 from prompt_cost.sim import Settings, policy_comparisons, simulate, unit_rates
 from prompt_cost.usage import load_usage
 
+from .compare import compare
 from .ui import INDEX_HTML, LLMS_TXT
 
 SERVICE = "llmpromptcost"
@@ -60,6 +61,8 @@ def handle(
             return _json(200, _models(query))
         if method == "POST" and path == "/api/estimate":
             return _json(200, _estimate(_body(body_text)))
+        if method == "POST" and path == "/api/compare":
+            return _json(200, compare(_body(body_text)))
         if method == "POST" and path == "/api/usage":
             return _json(200, _usage(_body(body_text)))
         if method == "POST" and path == "/api/session":
@@ -304,6 +307,11 @@ def _descriptor() -> dict[str, Any]:
             },
             {
                 "method": "POST",
+                "path": "/api/compare",
+                "description": "Compare one prompt at standard rates with and without a cache hit.",
+            },
+            {
+                "method": "POST",
                 "path": "/api/session",
                 "description": "Simulate a timed multi-request scenario, including cache expiry.",
             },
@@ -419,6 +427,35 @@ def _openapi() -> dict[str, Any]:
                         },
                     },
                     "responses": {"200": {"description": "Cost breakdown"}},
+                }
+            },
+            "/api/compare": {
+                "post": {
+                    "summary": "Compare standard prompt costs across providers",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["prompt"],
+                                    "properties": {
+                                        "prompt": {
+                                            "description": (
+                                                "Text, {characters: N}, or {tokens: N}."
+                                            )
+                                        },
+                                        "output_tokens": {
+                                            "type": "integer", "minimum": 0, "default": 500
+                                        },
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {
+                        "200": {"description": "Uncached and hypothetical full cache-hit costs"}
+                    },
                 }
             },
             "/api/usage": {

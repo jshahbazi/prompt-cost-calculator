@@ -45,6 +45,7 @@ in the user's Cloudflare config, so `cf auth login` is the only setup step.
 
 - `GET /api/models?platform=&endpoint=&region=` - model rates and any long-context tiers
 - `POST /api/estimate` - one request from its parts
+- `POST /api/compare` - compare standard prices and hypothetical cache hits for one prompt
 - `POST /api/session` - timed multi-request scenario
 - `POST /api/usage` - recorded usage from Claude, OpenAI, Bedrock, Gemini, xAI, or SubQ
 - `GET /llms.txt` - agent guide, `GET /openapi.json` - OpenAPI document

@@ -159,7 +159,12 @@ class TokenCounter:
 
 
 def estimate_tokens(text: str, model: ModelPrice) -> int:
-    n = len(text) / CHARS_PER_TOKEN
+    return estimate_tokens_from_length(len(text), model)
+
+
+def estimate_tokens_from_length(characters: int, model: ModelPrice) -> int:
+    """Apply the text estimate to a Unicode character count."""
+    n = characters / CHARS_PER_TOKEN
     if model.provider == "anthropic" and model.new_tokenizer:
         n *= NEW_TOKENIZER_INFLATION
     return max(round(n), 1)
