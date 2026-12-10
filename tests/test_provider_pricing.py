@@ -16,6 +16,7 @@ from prompt_cost.pricing import (
 
 def test_openai_modern_standard_cached_write_and_long_context_boundary():
     model = resolve_model("gpt-6.1-sol")
+    assert provider_rates(model, "openai", total_input=271_999) == ProviderRates(2, 10, 0.1, 2.5)
     assert provider_rates(model, "openai", total_input=272_000) == ProviderRates(2, 10, 0.1, 2.5)
     assert provider_rates(model, "openai", total_input=272_001) == ProviderRates(4, 15, 0.2, 5)
     assert provider_rates(model, "openai", batch=True, total_input=272_001) == ProviderRates(
@@ -144,6 +145,7 @@ def test_bedrock_batch_does_not_offer_prompt_caching():
 
 def test_bedrock_long_context_with_missing_price_data_is_rejected():
     model = resolve_model("claude-sonnet-4-6")
+    assert provider_rates(model, "bedrock", total_input=199_999).input == 3
     assert provider_rates(model, "bedrock", total_input=200_000).input == 3
     with pytest.raises(ValueError, match="long-context rates"):
         provider_rates(model, "bedrock", total_input=200_001)
@@ -151,6 +153,9 @@ def test_bedrock_long_context_with_missing_price_data_is_rejected():
 
 def test_bedrock_openai_routes_and_full_request_long_context():
     model = resolve_model("gpt-5.6-sol")
+    short = ProviderRates(5, 30, 0.5, 6.25)
+    assert provider_rates(model, "bedrock", "global", total_input=271_999) == short
+    assert provider_rates(model, "bedrock", "global", total_input=272_000) == short
     global_rates = provider_rates(model, "bedrock", "global", total_input=272_001)
     assert global_rates == ProviderRates(10, 45, 1, 12.5)
     us_rates = provider_rates(model, "bedrock", "us", total_input=272_001)
@@ -271,6 +276,7 @@ def test_bedrock_latest_claude_models_and_haiku_long_context():
         0.1, 0.5, 0.01, None, 0.125, 0.2
     )
     # AWS publishes long-context SKUs at 5x; the trigger is > 100K (assumed).
+    assert provider_rates(haiku, "bedrock", "global", total_input=99_999).input == 0.1
     assert provider_rates(haiku, "bedrock", "global", total_input=100_000).input == 0.1
     long = provider_rates(haiku, "bedrock", "global", total_input=100_001)
     assert long == ProviderRates(0.5, 2.5, 0.05, None, 0.625, 1.0)

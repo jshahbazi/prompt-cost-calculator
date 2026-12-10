@@ -52,6 +52,9 @@ def _rates(settings: Settings) -> str:
         "openai": "OpenAI API",
         "vertex": f"Vertex {settings.endpoint}",
         "bedrock": f"Bedrock {settings.region}/{settings.endpoint}",
+        "gemini": "Gemini Developer API",
+        "xai": "xAI API",
+        "subq": "SubQ API",
     }[settings.platform]
     return (
         f"{settings.model.name} on {where}: "
@@ -78,7 +81,7 @@ def render_sim(
         mods.append(f"Bedrock source region {s.region}, route {s.endpoint}")
     if s.batch:
         mods.append(
-            "batch published rates" if s.platform in {"openai", "bedrock"} else "batch 0.5x"
+            "batch 0.5x" if s.platform in {"anthropic", "vertex"} else "batch published rates"
         )
     if s.geo_us:
         mods.append("inference_geo=us 1.1x")

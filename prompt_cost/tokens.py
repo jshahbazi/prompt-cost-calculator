@@ -49,10 +49,12 @@ class TokenCounter:
             raise ValueError("OpenAI token counting supports only --tokenizer estimate")
         if platform == "bedrock" and method in {"api", "vertex"}:
             raise ValueError("Bedrock token counting supports only --tokenizer estimate")
+        if provider != "anthropic" and method in {"api", "vertex"}:
+            raise ValueError(f"{provider} token counting supports only --tokenizer estimate")
         self.vertex_project = vertex_project or os.environ.get("ANTHROPIC_VERTEX_PROJECT_ID")
         self.vertex_region = vertex_region or os.environ.get("CLOUD_ML_REGION") or "global"
         if method == "auto":
-            if provider == "openai" or platform == "bedrock":
+            if provider != "anthropic" or platform == "bedrock":
                 method = "estimate"
             elif os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
                 method = "api"
@@ -158,7 +160,7 @@ class TokenCounter:
 
 def estimate_tokens(text: str, model: ModelPrice) -> int:
     n = len(text) / CHARS_PER_TOKEN
-    if model.provider != "openai" and model.new_tokenizer:
+    if model.provider == "anthropic" and model.new_tokenizer:
         n *= NEW_TOKENIZER_INFLATION
     return max(round(n), 1)
 

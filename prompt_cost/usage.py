@@ -35,6 +35,11 @@ _SCHEMA_SOURCES = {
     ),
     "anthropic_messages": "https://platform.claude.com/docs/en/build-with-claude/prompt-caching",
     "bedrock_converse": "https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html",
+    "gemini_generate_content": "https://ai.google.dev/api/generate-content",
+    "xai_chat_completions": "https://docs.grok.com/developers/model-capabilities/text/best-practices",
+    "xai_responses": "https://docs.grok.com/developers/model-capabilities/text/best-practices",
+    "subq_chat_completions": "https://docs.subq.ai/using-the-api/models/",
+    "subq_responses": "https://docs.subq.ai/endpoints/responses-api/",
 }
 
 
@@ -107,7 +112,12 @@ def _reject_audio(*details: dict[str, Any]) -> None:
 
 
 def _openai_usage(
-    data: dict[str, Any], *, premium_write: bool, cached_input_supported: bool
+    data: dict[str, Any],
+    *,
+    premium_write: bool,
+    cached_input_supported: bool,
+    schema_prefix: str = "openai",
+    allow_cache_writes: bool = True,
 ) -> _Usage:
     if "cache_creation_input_tokens" in data or "cache_creation" in data:
         raise ValueError("Anthropic cache-creation fields cannot be used with an OpenAI model")
@@ -124,17 +134,23 @@ def _openai_usage(
         (in_details, "cached_tokens"), (data, "cached_tokens"), (data, "cache_read_input_tokens")
     )
     write = _same_counts((in_details, "cache_write_tokens"), (data, "cache_write_tokens"))
+    if not allow_cache_writes and write:
+        raise ValueError("cache-write usage is not supported for this provider")
     reasoning = _same_counts((out_details, "reasoning_tokens"), (data, "reasoning_tokens"))
     if read + write > input_tokens:
         raise ValueError("cached_tokens + cache_write_tokens exceeds total input tokens")
-    if reasoning > output_tokens:
+    # xAI Chat Completions reports completion_tokens without reasoning tokens;
+    # its Responses API output_tokens already includes reasoning.
+    separate_reasoning = schema_prefix == "xai" and chat
+    if reasoning > output_tokens and not separate_reasoning:
         raise ValueError("reasoning_tokens exceeds total output tokens")
-    if "total_tokens" in data and _count(data, "total_tokens") != input_tokens + output_tokens:
+    billable_output = output_tokens + reasoning if separate_reasoning else output_tokens
+    if "total_tokens" in data and _count(data, "total_tokens") != input_tokens + billable_output:
         raise ValueError("total_tokens does not equal input plus output tokens")
     result = _Usage(
-        "openai_chat_completions" if chat else "openai_responses",
+        f"{schema_prefix}_{'chat_completions' if chat else 'responses'}",
         input_tokens - read - write,
-        output_tokens,
+        billable_output,
         read=read,
         write=write,
         reasoning=reasoning,
@@ -159,6 +175,54 @@ def _openai_usage(
             "cache-write counter missing; all input not read from cache is priced at the "
             "standard input rate, which may understate cache-write charges"
         )
+    return result
+
+
+def _gemini_usage(data: dict[str, Any]) -> _Usage:
+    """Gemini Developer API usageMetadata uses inclusive prompt/output totals."""
+    if any(
+        key in data
+        for key in ("input_tokens", "output_tokens", "prompt_tokens", "completion_tokens")
+    ):
+        raise ValueError("Gemini usageMetadata fields cannot be mixed with OpenAI token counters")
+    prompt = _count(data, "promptTokenCount", required=True)
+    output = _count(data, "candidatesTokenCount")
+    read = _count(data, "cachedContentTokenCount")
+    reasoning = _count(data, "thoughtsTokenCount")
+    if read > prompt:
+        raise ValueError("cachedContentTokenCount exceeds promptTokenCount")
+    if _count(data, "toolUsePromptTokenCount"):
+        raise ValueError(
+            "toolUsePromptTokenCount is not supported by token-only pricing; "
+            "recorded usage may include separately priced tool activity"
+        )
+    for key in ("promptTokensDetails", "candidatesTokensDetails", "toolUsePromptTokensDetails"):
+        entries = data.get(key)
+        if entries is not None:
+            if not isinstance(entries, list):
+                raise ValueError(f"{key} must be an array")
+            for entry in entries:
+                detail = _object(entry, key + " entry")
+                modality = detail.get("modality")
+                if modality not in (None, "TEXT", "IMAGE", "VIDEO") and _count(
+                    detail, "tokenCount"
+                ):
+                    raise ValueError(f"{key} includes unsupported {modality!r} token usage")
+    # Gemini reports thought tokens separately from candidate tokens; both
+    # are billed as output. Avoid relying on totalTokenCount to add them twice.
+    output += reasoning
+    if "totalTokenCount" in data and _count(data, "totalTokenCount") != prompt + output:
+        raise ValueError("totalTokenCount does not equal prompt plus candidate tokens")
+    if any(
+        key in data
+        for key in ("cacheWriteTokens", "cache_write_tokens", "cache_creation_input_tokens")
+    ):
+        raise ValueError("Gemini cache storage/write usage is not represented by usageMetadata")
+    result = _Usage(
+        "gemini_generate_content", prompt - read, output, read=read, reasoning=reasoning
+    )
+    if prompt and "cachedContentTokenCount" not in data:
+        result.assumption("cachedContentTokenCount missing; assuming zero cached input tokens")
     return result
 
 
@@ -316,6 +380,28 @@ def _record_usage(
             write=write,
             reasoning=reasoning,
         )
+    if "usageMetadata" in data:
+        if model.provider != "gemini":
+            raise ValueError("Gemini usageMetadata requires a Gemini model")
+        if ttl is not None:
+            raise ValueError("Gemini direct usage does not support cache-write TTL accounting")
+        return _gemini_usage(_object(data["usageMetadata"], "usageMetadata"))
+    if model.provider == "gemini" and "promptTokenCount" in data:
+        if ttl is not None:
+            raise ValueError("Gemini direct usage does not support cache-write TTL accounting")
+        return _gemini_usage(data)
+    if model.provider in {"xai", "subq"}:
+        if ttl is not None:
+            raise ValueError(f"{model.provider} usage does not support cache-write TTL accounting")
+        if any(key in data for key in ("cache_write_tokens", "cache_creation_input_tokens")):
+            raise ValueError(f"{model.provider} usage does not support cache-write counters")
+        return _openai_usage(
+            data,
+            premium_write=False,
+            cached_input_supported=True,
+            schema_prefix=model.provider,
+            allow_cache_writes=False,
+        )
     if model.provider == "openai":
         if ttl not in (None, "30m", "24h"):
             raise ValueError("OpenAI recorded usage uses provider-managed cache-write TTLs")
@@ -329,9 +415,12 @@ def _record_usage(
 
 def _record_metadata(record: dict[str, Any], key: str, *aliases: str) -> str | None:
     """Read response-level and native usage metadata without hiding conflicts."""
-    usage = _object(record["usage"], "usage") if "usage" in record else record
+    containers = [record]
+    for usage_key in ("usage", "usageMetadata"):
+        if usage_key in record:
+            containers.append(_object(record[usage_key], usage_key))
     values: list[str] = []
-    for container in (record, usage):
+    for container in containers:
         for name in (key, *aliases):
             value = container.get(name)
             if value is None:
@@ -431,7 +520,9 @@ def _record_iterations(
         return [(record, notes, billed, None)]
     if not isinstance(iterations, list):
         raise ValueError("usage.iterations must be an array")
-    identifier = record.get("model", record.get("modelId", fallback_model))
+    identifier = record.get(
+        "model", record.get("modelId", record.get("modelVersion", fallback_model))
+    )
     if not isinstance(identifier, str):
         raise ValueError("model missing; supply --model or a model field in each response")
     try:
@@ -578,7 +669,9 @@ def price_recorded_usage(
     warnings: list[str] = []
     for index, record, assumptions, billed, iteration in records:
         try:
-            identifier = record.get("model", record.get("modelId", model))
+            identifier = record.get(
+                "model", record.get("modelId", record.get("modelVersion", model))
+            )
             if not isinstance(identifier, str) or not identifier.strip():
                 raise ValueError("model missing; supply --model or a model field in each response")
             route = model_endpoint(identifier)

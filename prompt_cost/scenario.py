@@ -139,9 +139,10 @@ class Builder:
                 n = _count(source["tokens"], "tokens")
                 return n, self._unknown_digest("tokens", n, source)
             if "image" in source:
-                if self.counter.provider == "openai":
+                if self.counter.provider != "anthropic":
                     raise ValueError(
-                        "OpenAI image dimensions are model-specific; use {tokens: N} instead"
+                        f"{self.model.name} image dimensions are model-specific; "
+                        "use {tokens: N} instead"
                     )
                 w, h = (int(x) for x in str(source["image"]).lower().split("x"))
                 self.counter.note_estimate("image dimensions with model-specific resizing")
@@ -171,15 +172,15 @@ class Builder:
             return None
         body = json.dumps(tools, sort_keys=True)
         m = self.model
-        if self.counter.provider == "openai" and builtin:
+        if self.counter.provider != "anthropic" and builtin:
             raise ValueError(
-                "Claude built-in tools (bash, text_editor) are not supported for OpenAI"
+                f"Claude built-in tools (bash, text_editor) are not supported for {m.name}"
             )
         measured = self.counter.count_tools(tools, m, tool_choice)
         if measured is not None:
             tokens = measured  # definitions + hidden tool-use system prompt, API estimate
         else:
-            if self.counter.provider == "openai":
+            if self.counter.provider != "anthropic":
                 tokens = self.counter.count(body, m) if tools else 0
                 return Segment("tools", tokens, text_digest(body + "|" + tool_choice))
             overhead = m.tool_prompt_any if tool_choice in {"any", "tool"} else m.tool_prompt_auto
@@ -225,7 +226,7 @@ def load(spec: dict[str, Any], base_dir: Path, overrides: dict[str, Any] | None 
     model = resolve_model(requested_model)
     provider = model.provider
     if not platform:
-        platform = "openai" if provider == "openai" else "anthropic"
+        platform = provider
     if not spec.get("platform") and model.model_id.startswith("gpt-oss"):
         platform = "bedrock"
     policy = cache_policy(model, platform)

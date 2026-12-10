@@ -319,7 +319,8 @@ MODELS: dict[str, ModelPrice] = {
 # page equals the first-party rate x the endpoint multiplier, with the same
 # cache (1.25x / 2x / read) and batch (0.5x) multipliers -- the page rounds
 # some cells for display ($1.88 for $1.875). The exceptions are encoded below.
-PLATFORMS = ("anthropic", "vertex", "openai", "bedrock")
+DIRECT_TOKEN_PLATFORMS = ("gemini", "xai", "subq")
+PLATFORMS = ("anthropic", "vertex", "openai", "bedrock", *DIRECT_TOKEN_PLATFORMS)
 VERTEX_PRICING_SOURCE = "https://cloud.google.com/model-garden/partner-models/pricing"
 VERTEX_PRICING_AS_OF = "2026-12-07"
 # Global = list price; every regional and multi-region endpoint is +10%.
@@ -416,6 +417,39 @@ class CachePolicy:
     ttls: tuple[str, ...]
     default_ttl: str
     simulated: bool = True
+
+
+# Direct API list prices, verified 2026-12-10. Gemini batch discounts
+# input/output, leaving cached input unchanged. Grok batch discounts all
+# token categories. SubQ's limited-time launch promotion is excluded.
+_DIRECT_PRICING_SOURCES = {
+    "gemini": "https://ai.google.dev/gemini-api/docs/pricing#gemini-3.1-pro-preview",
+    "xai": "https://docs.grok.com/developers/pricing",
+    "subq": "https://docs.subq.ai/using-the-api/release-notes/",
+}
+_DIRECT_MODELS = {
+    "gemini": ModelPrice(
+        "gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", 2.0, 12.0,
+        long_context_threshold=200_000, long_input=4.0, long_output=18.0,
+        geo_supported=False, new_tokenizer=False, keeps_prior_thinking=False,
+        provider="gemini",
+        notes=("Explicit cache storage fees are outside generation token pricing.",),
+    ),
+    "xai": ModelPrice(
+        "grok-4.7", "Grok 4.7", 2.0, 6.0,
+        cache_read_mult=0.25,
+        long_context_threshold=200_000, long_input=4.0, long_output=12.0,
+        geo_supported=False, new_tokenizer=False, keeps_prior_thinking=False,
+        provider="xai",
+    ),
+    "subq": ModelPrice(
+        "subq-savant-1.4", "SubQ Savant 1.4", 0.10, 0.50,
+        geo_supported=False, new_tokenizer=False, keeps_prior_thinking=False,
+        provider="subq",
+        notes=("Flat list rates across the 4M-token context. Launch promotion excluded.",),
+    ),
+}
+MODELS.update((model.model_id, model) for model in _DIRECT_MODELS.values())
 
 
 def _openai_rates(
@@ -760,6 +794,32 @@ _BEDROCK_UNPRICED_LONG = frozenset(
 # other routes are 1.1x.
 _BEDROCK_LONG_CONTEXT = {"claude-haiku-5-5": (0.5, 2.5, 0.625, 1.0, 0.05)}
 _BEDROCK_LONG_CONTEXT_THRESHOLD = 100_000
+_OPENAI_LONG_CONTEXT_THRESHOLD = 272_000
+
+
+def long_context_cutoff(model: ModelPrice, platform: str) -> tuple[int, bool] | None:
+    """Return the priced cutoff and whether the long tier includes that count."""
+    key = model.model_id
+    if platform == "vertex" and key in VERTEX_LONG_CONTEXT:
+        return VERTEX_LONG_CONTEXT_THRESHOLDS.get(key, VERTEX_LONG_CONTEXT_THRESHOLD), True
+    if platform == "bedrock" and key in _BEDROCK_LONG_CONTEXT:
+        return _BEDROCK_LONG_CONTEXT_THRESHOLD, False
+    if (
+        (platform == "openai" and key in _OPENAI_STANDARD_LONG)
+        or (platform == "bedrock" and key in _BEDROCK_OPENAI)
+    ):
+        return _OPENAI_LONG_CONTEXT_THRESHOLD, False
+    if platform == model.provider and model.long_context_threshold is not None:
+        return model.long_context_threshold, platform == "xai"
+    return None
+
+
+def uses_long_context(model: ModelPrice, platform: str, total_input: int) -> bool:
+    cutoff = long_context_cutoff(model, platform)
+    if cutoff is None:
+        return False
+    threshold, inclusive = cutoff
+    return total_input >= threshold if inclusive else total_input > threshold
 
 
 def _scaled_rates(rates: ProviderRates, multiplier: float) -> ProviderRates:
@@ -785,12 +845,33 @@ def provider_rates(
     fast: bool = False,
     total_input: int = 0,
 ) -> ProviderRates:
-    """Resolve OpenAI/Bedrock prices; reject unsupported or unaudited options."""
+    """Resolve token rates for a price book and reject unsupported options."""
     key = model.model_id
     if batch and fast:
         raise ValueError("batch and fast pricing cannot be combined")
     if total_input < 0:
         raise ValueError("total_input must be nonnegative")
+    if platform in DIRECT_TOKEN_PLATFORMS:
+        if endpoint not in {"global", ""}:
+            raise ValueError(f"regional processing rates are not modeled for {platform}")
+        if key != _DIRECT_MODELS[platform].model_id:
+            raise ValueError(f"{model.name} is not on the {platform} price list")
+        if fast or (batch and platform == "subq"):
+            tier = "fast" if fast else "batch"
+            raise ValueError(f"{model.name} has no {tier} price in this book")
+        input_rate, output_rate = model.input, model.output
+        if (
+            uses_long_context(model, platform, total_input)
+            and model.long_input is not None
+            and model.long_output is not None
+        ):
+            input_rate, output_rate = model.long_input, model.long_output
+        rates = ProviderRates(input_rate, output_rate, input_rate * model.cache_read_mult, None)
+        if batch and platform == "gemini":
+            return ProviderRates(
+                input_rate * BATCH_MULT, output_rate * BATCH_MULT, rates.cache_read, None
+            )
+        return _scaled_rates(rates, 0.8) if batch else rates
     if platform == "openai":
         if endpoint not in {"global", ""}:
             raise ValueError("OpenAI regional processing rates are not in this price book")
@@ -799,7 +880,7 @@ def provider_rates(
         table = _OPENAI_BATCH if batch else _OPENAI_FAST if fast else _OPENAI_STANDARD
         if key not in table:
             raise ValueError(f"{model.name} has no published {'batch' if batch else 'fast'} rate")
-        if total_input > 272_000 and key in _OPENAI_STANDARD_LONG:
+        if uses_long_context(model, platform, total_input):
             long_table = (
                 _OPENAI_BATCH_LONG
                 if batch
@@ -815,7 +896,7 @@ def provider_rates(
             return long_table[key]
         return table[key]
     if platform != "bedrock":
-        raise ValueError("provider_rates supports openai and bedrock")
+        raise ValueError(f"no explicit token rate table for {platform}")
     if endpoint not in BEDROCK_ENDPOINTS:
         raise ValueError(f"Bedrock endpoint must be one of {', '.join(BEDROCK_ENDPOINTS)}")
     if region not in BEDROCK_REGIONS:
@@ -837,7 +918,11 @@ def provider_rates(
     if key in _BEDROCK_OPENAI:
         if batch:
             raise ValueError(f"{model.name} does not support Bedrock batch inference")
-        rates = _OPENAI_STANDARD_LONG[key] if total_input > 272_000 else _OPENAI_STANDARD[key]
+        rates = (
+            _OPENAI_STANDARD_LONG[key]
+            if uses_long_context(model, platform, total_input)
+            else _OPENAI_STANDARD[key]
+        )
         return _scaled_rates(rates, 1.0 if endpoint == "global" else 1.1)
     if total_input > 200_000 and key in _BEDROCK_UNPRICED_LONG:
         raise ValueError(
@@ -847,7 +932,7 @@ def provider_rates(
     raw = (_BEDROCK_CLAUDE_GLOBAL if endpoint == "global" else _BEDROCK_CLAUDE_GEO)[key]
     input_rate, output_rate, write_5m, write_1h, read = raw
     long = _BEDROCK_LONG_CONTEXT.get(key)
-    if long and total_input > _BEDROCK_LONG_CONTEXT_THRESHOLD:
+    if long and uses_long_context(model, platform, total_input):
         route_mult = 1.0 if endpoint == "global" else 1.1
         input_rate, output_rate, write_5m, write_1h, read = (
             value * route_mult for value in long
@@ -864,6 +949,8 @@ def provider_rates(
 
 
 def cache_policy(model: ModelPrice, platform: str) -> CachePolicy:
+    if platform in DIRECT_TOKEN_PLATFORMS:
+        return CachePolicy(0, (), "5m", simulated=False)
     if model.provider == "openai":
         modern = (
             model.model_id in _OPENAI_STANDARD
@@ -892,11 +979,14 @@ def pricing_source(platform: str) -> str:
         "vertex": VERTEX_PRICING_SOURCE,
         "openai": OPENAI_PRICING_SOURCE,
         "bedrock": BEDROCK_PRICING_SOURCE,
+        **_DIRECT_PRICING_SOURCES,
     }[platform]
 
 
 def pricing_as_of(platform: str) -> str:
     """Snapshot date of the price book used for ``platform``."""
+    if platform in DIRECT_TOKEN_PLATFORMS:
+        return "2026-12-10"
     return {
         "anthropic": PRICING_AS_OF,
         "vertex": VERTEX_PRICING_AS_OF,
@@ -908,6 +998,10 @@ def pricing_as_of(platform: str) -> str:
 def platform_models(
     platform: str, endpoint: str = "global", region: str = "us-east-1"
 ) -> list[ModelPrice]:
+    if platform in DIRECT_TOKEN_PLATFORMS:
+        model = _DIRECT_MODELS[platform]
+        provider_rates(model, platform, endpoint, region)
+        return [model]
     if platform == "anthropic":
         return [model for model in MODELS.values() if model.provider == "anthropic"]
     if platform == "vertex":
@@ -930,6 +1024,8 @@ def platform_models(
 
 
 def default_model(platform: str) -> str:
+    if platform in DIRECT_TOKEN_PLATFORMS:
+        return _DIRECT_MODELS[platform].model_id
     return (
         "gpt-6.1-sol"
         if platform == "openai"
@@ -970,13 +1066,15 @@ def platform_problems(
     warnings: list[str] = []
     if platform not in PLATFORMS:
         errors.append(f"platform must be one of {', '.join(PLATFORMS)} (got {platform!r})")
-    elif platform in {"openai", "bedrock"}:
+    elif platform in ("openai", "bedrock", *DIRECT_TOKEN_PLATFORMS):
         try:
             provider_rates(model, platform, endpoint, region, batch=batch)
         except ValueError as exc:
             errors.append(str(exc))
         if platform == "bedrock" and web_searches:
             errors.append("Bedrock built-in web search pricing is not in this price book")
+        if platform in DIRECT_TOKEN_PLATFORMS and web_searches:
+            errors.append(f"{platform} web-search tool fees are outside token pricing")
         if platform == "bedrock" and model.model_id.startswith("claude-mythos"):
             warnings.append(
                 "Bedrock Mythos access is gated; model access must be approved separately"
@@ -1018,6 +1116,7 @@ _ALIASES = {
     "claude-opus-4": "claude-opus-4-0",
     "claude-sonnet-4": "claude-sonnet-4-0",
     "claude-haiku-3-5": "claude-3-5-haiku",
+    "grok-4.7-latest": "grok-4.7",
 }
 
 
@@ -1029,6 +1128,8 @@ def resolve_model(model: str) -> ModelPrice:
     suffixes, and Claude Code's ``[1m]`` suffix.
     """
     key = model.strip().lower()
+    if key.startswith("models/gemini-"):
+        key = key.removeprefix("models/")
     key = re.sub(r"\[.*?\]$", "", key)
     key = key.split("@", 1)[0]
     key = re.sub(r"^(?:(?:global|us|eu|apac|au|jp|in|us-gov)\.)?(?:anthropic|openai)\.", "", key)

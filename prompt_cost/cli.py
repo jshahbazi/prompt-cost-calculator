@@ -3,7 +3,7 @@
 estimate    one request built from files/flags (prompt, CLAUDE.md, tools, output, timing)
 session     a timed multi-request scenario file (YAML/JSON) with cache expiry
 transcript  price a real Claude Code session's recorded billing attempts
-usage       price OpenAI, Anthropic, or Bedrock JSON/JSONL response usage
+usage       price JSON/JSONL response usage from a supported API
 models      the price table
 """
 
@@ -19,6 +19,7 @@ from . import report
 from .pricing import (
     PLATFORMS,
     cache_policy,
+    long_context_cutoff,
     platform_models,
 )
 from .scenario import Loaded, load, load_file, parse_duration
@@ -79,7 +80,7 @@ def _platform_args(p: argparse.ArgumentParser, defaults: bool = False) -> None:
         "--platform",
         choices=list(PLATFORMS),
         default="anthropic" if defaults else None,
-        help="price list: anthropic, vertex, openai, or bedrock (default anthropic)",
+        help="provider price list (default anthropic)",
     )
     p.add_argument(
         "--endpoint",
@@ -183,8 +184,8 @@ def cmd_session(a: argparse.Namespace) -> int:
 
 
 def cmd_transcript(a: argparse.Namespace) -> int:
-    if a.platform == "openai":
-        raise ValueError("transcript reads Claude Code logs; use usage for OpenAI responses")
+    if a.platform not in {"anthropic", "vertex", "bedrock"}:
+        raise ValueError("transcript reads Claude Code logs; use usage for other APIs")
     path = find_transcript(a.ref)
     result = load_transcript(
         path,
@@ -206,21 +207,31 @@ def cmd_models(a: argparse.Namespace) -> int:
     rows = []
     for m in models:
         policy = cache_policy(m, a.platform)
-        r = unit_rates(m, Settings(m, platform=a.platform, endpoint=a.endpoint, region=a.region))
-        writes = r.get("cache-write", r.get("5m-write"))
-        rows.append(
-            [
-                m.model_id,
-                *(
-                    _format_rate(v)
-                    for v in (r["input"], writes, r.get("1h-write"), r["cache-read"], r["output"])
-                ),
-                f"{policy.min_cacheable:,}",
-                "/".join(policy.ttls) if policy.simulated else "usage only",
+        settings = Settings(m, platform=a.platform, endpoint=a.endpoint, region=a.region)
+        cutoff = long_context_cutoff(m, a.platform)
+        tiers = [("-", 0)]
+        if cutoff is not None:
+            threshold, inclusive = cutoff
+            tiers = [
+                (f"{'<' if inclusive else '<='} {threshold:,}", 0),
+                (f"{'>=' if inclusive else '>'} {threshold:,}", threshold + int(not inclusive)),
             ]
-        )
+        for label, total_input in tiers:
+            r = unit_rates(m, settings, total_input=total_input)
+            writes = r.get("cache-write", r.get("5m-write"))
+            rates = (r["input"], writes, r.get("1h-write"), r["cache-read"], r["output"])
+            rows.append(
+                [
+                    m.model_id,
+                    label,
+                    *(_format_rate(rate) for rate in rates),
+                    f"{policy.min_cacheable:,}" if policy.simulated else "-",
+                    "/".join(policy.ttls) if policy.simulated else "usage only",
+                ]
+            )
     headers = [
         "model",
+        "prompt tokens",
         "input",
         "cache-write",
         "1h-write",
@@ -229,8 +240,8 @@ def cmd_models(a: argparse.Namespace) -> int:
         "min-cache",
         "cache TTL",
     ]
-    print(report._table(headers, rows, right={1, 2, 3, 4, 5, 6}))
-    print("\nStandard short-context rates. '-' means unavailable. Model/route/tier checks apply.")
+    print(report._table(headers, rows, right={2, 3, 4, 5, 6, 7}))
+    print("\nStandard list rates. Model/route/tier checks apply.")
     return 0
 
 

@@ -11,7 +11,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from prompt_cost.pricing import PLATFORMS, cache_policy, platform_models, pricing_source
+from prompt_cost.pricing import (
+    PLATFORMS,
+    cache_policy,
+    long_context_cutoff,
+    platform_models,
+    pricing_source,
+)
 from prompt_cost.report import sim_json
 from prompt_cost.scenario import load, parse_duration
 from prompt_cost.sim import Settings, policy_comparisons, simulate, unit_rates
@@ -235,24 +241,26 @@ def _models(query: dict[str, str]) -> dict[str, Any]:
     rows = []
     for model in platform_models(platform, endpoint, region):
         policy = cache_policy(model, platform)
-        rates = unit_rates(
-            model, Settings(model, platform=platform, endpoint=endpoint, region=region)
-        )
-        rows.append(
-            {
-                "model": model.model_id,
-                "name": model.name,
-                "provider": model.provider,
-                "input": rates["input"],
-                "cache_write_5m": rates.get("cache-write", rates.get("5m-write")),
-                "cache_write_1h": rates.get("1h-write"),
-                "cache_read": rates["cache-read"],
-                "output": rates["output"],
-                "min_cacheable": policy.min_cacheable,
-                "cache_ttls": list(policy.ttls) if policy.simulated else [],
-                "cache_simulated": policy.simulated,
+        settings = Settings(model, platform=platform, endpoint=endpoint, region=region)
+        row = {
+            "model": model.model_id,
+            "name": model.name,
+            "provider": model.provider,
+            **_model_rates(unit_rates(model, settings)),
+            "min_cacheable": policy.min_cacheable,
+            "cache_ttls": list(policy.ttls) if policy.simulated else [],
+            "cache_simulated": policy.simulated,
+        }
+        cutoff = long_context_cutoff(model, platform)
+        if cutoff is not None:
+            threshold_tokens, inclusive = cutoff
+            long_input = threshold_tokens if inclusive else threshold_tokens + 1
+            row["long_context"] = {
+                "threshold_tokens": threshold_tokens,
+                "inclusive": inclusive,
+                **_model_rates(unit_rates(model, settings, total_input=long_input)),
             }
-        )
+        rows.append(row)
     return {
         "ok": True,
         "platform": platform,
@@ -261,6 +269,16 @@ def _models(query: dict[str, str]) -> dict[str, Any]:
         "pricing_source": pricing_source(platform),
         "unit": "USD per million tokens",
         "models": rows,
+    }
+
+
+def _model_rates(rates: dict[str, float | None]) -> dict[str, float | None]:
+    return {
+        "input": rates["input"],
+        "cache_write_5m": rates.get("cache-write", rates.get("5m-write")),
+        "cache_write_1h": rates.get("1h-write"),
+        "cache_read": rates["cache-read"],
+        "output": rates["output"],
     }
 
 
@@ -275,7 +293,9 @@ def _descriptor() -> dict[str, Any]:
             {
                 "method": "GET",
                 "path": "/api/models",
-                "description": "Price table for a platform. Query: platform, endpoint, region.",
+                "description": (
+                    "Standard and applicable long-context rates. Query: platform, endpoint, region."
+                ),
             },
             {
                 "method": "POST",
@@ -290,7 +310,7 @@ def _descriptor() -> dict[str, Any]:
             {
                 "method": "POST",
                 "path": "/api/usage",
-                "description": "Price recorded Anthropic, OpenAI or Bedrock usage JSON.",
+                "description": "Price recorded API usage, including cache and reasoning tokens.",
             },
         ],
     }
@@ -310,7 +330,7 @@ def _openapi() -> dict[str, Any]:
             "version": VERSION,
             "description": (
                 "Prompt, cache and output token pricing for Anthropic, OpenAI, "
-                "Google Vertex AI and Amazon Bedrock. All amounts in USD."
+                "Google Vertex AI, Amazon Bedrock, Gemini, xAI and SubQ. All amounts in USD."
             ),
             "license": {"name": "MIT"},
         },
@@ -324,7 +344,13 @@ def _openapi() -> dict[str, Any]:
                         {"name": "endpoint", "in": "query", "schema": {"type": "string"}},
                         {"name": "region", "in": "query", "schema": {"type": "string"}},
                     ],
-                    "responses": {"200": {"description": "Model rates per million tokens"}},
+                    "responses": {
+                        "200": {
+                            "description": (
+                                "Model rates per million tokens with any long-context tiers"
+                            )
+                        }
+                    },
                 }
             },
             "/api/estimate": {

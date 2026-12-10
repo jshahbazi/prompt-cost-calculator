@@ -216,6 +216,7 @@ def test_direct_segment_digest_does_not_hide_token_or_block_changes(
 def test_haiku_5_5_prompt_length_pricing_boundary() -> None:
     model = resolve_model("claude-haiku-5-5")
     # "over 100,000 tokens": exactly 100K stays at the short-context rates.
+    assert price_usage(model, uncached=99_999)["input"] == pytest.approx(0.0099999)
     assert price_usage(model, uncached=100_000)["input"] == pytest.approx(0.01)
     assert price_usage(model, uncached=100_001)["input"] == pytest.approx(0.0500005)
     # Cache reads and writes count toward the prompt length.
@@ -240,9 +241,23 @@ def test_vertex_haiku_5_5_prompt_band() -> None:
         0.0099999
     )
     assert price_usage(model, platform="vertex", uncached=100_000)["input"] == pytest.approx(0.05)
+    assert price_usage(model, platform="vertex", uncached=100_001)[
+        "input"
+    ] == pytest.approx(0.0500005)
     assert price_usage(
         model, platform="vertex", endpoint="us", uncached=100_000
     )["input"] == pytest.approx(0.055)
     assert price_usage(model, platform="vertex", uncached=100_000, batch=True)[
         "input"
     ] == pytest.approx(0.025)
+
+
+@pytest.mark.parametrize(
+    "prompt,input_rate,output_rate",
+    [(199_999, 3, 15), (200_000, 6, 22.5), (200_001, 6, 22.5)],
+)
+def test_vertex_sonnet_4_5_prompt_band(prompt: int, input_rate: float, output_rate: float) -> None:
+    model = resolve_model("claude-sonnet-4-5")
+    priced = price_usage(model, platform="vertex", uncached=prompt, output=1000)
+    assert priced["input"] == pytest.approx(prompt * input_rate / 1_000_000)
+    assert priced["output"] == pytest.approx(output_rate / 1000)

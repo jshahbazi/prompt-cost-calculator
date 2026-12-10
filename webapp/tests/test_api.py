@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 from app.api import handle
 
 
@@ -38,6 +39,59 @@ def test_models_anthropic():
     assert data["models"]
     row = data["models"][0]
     assert {"model", "input", "output", "cache_read", "min_cacheable"} <= row.keys()
+
+
+@pytest.mark.parametrize(
+    ("platform", "model", "standard", "cutoff", "inclusive", "long"),
+    [
+        ("gemini", "gemini-3.1-pro-preview", (2, 0.20, 12), 200_000, False, (4, 0.40, 18)),
+        ("xai", "grok-4.7", (2, 0.50, 6), 200_000, True, (4, 1, 12)),
+        ("subq", "subq-savant-1.4", (0.10, 0.01, 0.50), None, None, None),
+        ("anthropic", "claude-haiku-5-5", (0.10, 0.01, 0.50), 100_000, False, (0.50, 0.05, 2.50)),
+        ("openai", "gpt-6-luna", (0.10, 0.01, 0.50), 272_000, False, (0.20, 0.02, 0.75)),
+    ],
+)
+def test_models_price_tiers(platform, model, standard, cutoff, inclusive, long):
+    status, data = call("GET", "/api/models", query=f"platform={platform}")
+    assert status == 200, data
+    assert data["unit"] == "USD per million tokens"
+    row = next(row for row in data["models"] if row["model"] == model)
+    assert (row["input"], row["cache_read"], row["output"]) == pytest.approx(standard)
+    if cutoff is None:
+        assert "long_context" not in row
+        return
+    tier = row["long_context"]
+    assert tier["threshold_tokens"] == cutoff
+    assert tier["inclusive"] is inclusive
+    assert (tier["input"], tier["cache_read"], tier["output"]) == pytest.approx(long)
+
+
+@pytest.mark.parametrize(
+    ("platform", "model", "rates"),
+    [
+        ("gemini", "gemini-3.1-pro-preview", [(2, 12), (2, 12), (4, 18)]),
+        ("xai", "grok-4.7", [(2, 6), (4, 12), (4, 12)]),
+        ("subq", "subq-savant-1.4", [(0.10, 0.50)] * 3),
+    ],
+)
+def test_estimate_around_200k_boundary(platform, model, rates):
+    output, input_counts = 1_000, (199_999, 200_000, 200_001)
+    for tokens, (input_rate, output_rate) in zip(input_counts, rates, strict=True):
+        status, data = call(
+            "POST",
+            "/api/estimate",
+            {
+                "platform": platform,
+                "model": model,
+                "prompt": {"tokens": tokens},
+                "output_tokens": output,
+            },
+        )
+        assert status == 200, data
+        priced = data["requests"][0]
+        assert priced["total_input"] == tokens
+        assert priced["cost"]["input"] == pytest.approx(tokens * input_rate / 1_000_000)
+        assert priced["cost"]["output"] == pytest.approx(output * output_rate / 1_000_000)
 
 
 def test_models_unknown_platform():

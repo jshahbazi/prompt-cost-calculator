@@ -41,6 +41,8 @@ INDEX_HTML = r"""<!doctype html>
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th, td { text-align:right; padding:6px 8px; border-bottom:1px solid var(--line); white-space:nowrap; }
   th:first-child, td:first-child { text-align:left; }
+  th[scope=row] { font-weight:500; }
+  caption { text-align:left; margin-bottom:8px; }
   .scroll { overflow:auto; }
   footer { max-width:980px; margin:0 auto; padding:0 20px 40px; font-size:13px; opacity:.7; }
   code { font-size:.95em; }
@@ -50,8 +52,8 @@ INDEX_HTML = r"""<!doctype html>
 <body>
 <header>
   <h1>LLM Prompt Cost</h1>
-  <p>Price a prompt, recorded usage, or a timed session across Claude, OpenAI, Vertex AI and Bedrock &mdash;
-     prompt caching included. Same maths as the <code>prompt-cost</code> CLI, over HTTP.</p>
+  <p>Price a prompt, recorded usage, or a timed session across Claude, OpenAI, Gemini, Grok,
+     SubQ, Vertex AI and Bedrock. Prompt caching is included.</p>
 </header>
 <main>
   <nav role="tablist">
@@ -65,7 +67,8 @@ INDEX_HTML = r"""<!doctype html>
       <div class="grid">
         <div><label for="e-platform">Platform</label>
           <select id="e-platform"><option>anthropic</option><option>vertex</option>
-          <option>openai</option><option>bedrock</option></select></div>
+          <option>openai</option><option>bedrock</option><option value="gemini">Gemini API</option>
+          <option value="xai">xAI (Grok)</option><option value="subq">SubQ</option></select></div>
         <div><label for="e-model">Model</label><select id="e-model"></select></div>
         <div><label for="e-endpoint">Endpoint / route</label>
           <input id="e-endpoint" placeholder="global" value="global"></div>
@@ -114,7 +117,8 @@ INDEX_HTML = r"""<!doctype html>
       <div class="grid">
         <div><label for="u-platform">Platform</label>
           <select id="u-platform"><option>anthropic</option><option>openai</option>
-          <option>bedrock</option></select></div>
+          <option>bedrock</option><option value="gemini">Gemini API</option>
+          <option value="xai">xAI (Grok)</option><option value="subq">SubQ</option></select></div>
         <div><label for="u-model">Model (fallback)</label><input id="u-model"></div>
         <div><label for="u-ttl">Cache TTL</label>
           <select id="u-ttl"><option value="">unsplit</option><option>5m</option>
@@ -132,15 +136,22 @@ INDEX_HTML = r"""<!doctype html>
       <div class="grid">
         <div><label for="m-platform">Platform</label>
           <select id="m-platform"><option>anthropic</option><option>vertex</option>
-          <option>openai</option><option>bedrock</option></select></div>
+          <option>openai</option><option>bedrock</option><option value="gemini">Gemini API</option>
+          <option value="xai">xAI (Grok)</option><option value="subq">SubQ</option></select></div>
         <div><label for="m-endpoint">Endpoint / route</label><input id="m-endpoint" value="global"></div>
         <div><label for="m-region">Bedrock region</label><input id="m-region" value="us-east-1"></div>
       </div>
       <div class="row"><button class="go" type="submit">Show prices</button></div>
     </form>
-    <div class="card scroll"><table id="models-table"><thead><tr>
-      <th>model</th><th>input</th><th>5m write</th><th>1h write</th><th>cache read</th>
-      <th>output</th><th>min cache</th></tr></thead><tbody></tbody></table></div>
+    <div class="card scroll"><table id="models-table">
+      <caption>Standard list rates per 1 million tokens. Total input, including cached tokens,
+        selects the rates for the entire request.</caption>
+      <thead><tr><th scope="col">Model</th><th scope="col">Input tokens per request</th>
+        <th scope="col">Input</th><th scope="col">Cache read</th><th scope="col">Output</th>
+        <th scope="col">Cache write</th><th scope="col">1h cache write</th>
+        <th scope="col">Min. cache tokens</th></tr></thead><tbody></tbody></table>
+      <p class="hint" id="gemini-storage" hidden>Gemini explicit cache storage costs $4.50 per 1 million token-hours separately.</p>
+    </div>
   </section>
 </main>
 <footer>
@@ -152,6 +163,10 @@ INDEX_HTML = r"""<!doctype html>
 <script>
 const $ = (id) => document.getElementById(id);
 const json = (data) => JSON.stringify(data, null, 2);
+const tokenCount = new Intl.NumberFormat('en-US');
+const unitPrice = new Intl.NumberFormat('en-US', {
+  style: 'currency', currency: 'USD', maximumFractionDigits: 8,
+});
 
 document.querySelectorAll('nav button').forEach((button) => {
   button.addEventListener('click', () => {
@@ -196,15 +211,36 @@ async function loadTable() {
     endpoint: $('m-endpoint').value || 'global', region: $('m-region').value || 'us-east-1' });
   const data = await api('/api/models?' + params);
   const body = $('models-table').querySelector('tbody');
-  body.innerHTML = '';
-  if (data.error) { body.innerHTML = '<tr><td colspan="7">' + data.error.message + '</td></tr>'; return; }
+  body.replaceChildren();
+  $('gemini-storage').hidden = data.platform !== 'gemini';
+  if (data.error) {
+    const cell = body.insertRow().insertCell();
+    cell.colSpan = 8;
+    cell.textContent = data.error.message;
+    return;
+  }
   data.models.forEach((model) => {
-    const row = body.insertRow();
-    [model.model, model.input, model.cache_write_5m, model.cache_write_1h,
-     model.cache_read, model.output, model.min_cacheable].forEach((value) => {
-      row.insertCell().textContent = value == null ? '-' : value;
-    });
+    const long = model.long_context;
+    if (long) {
+      const threshold = tokenCount.format(long.threshold_tokens);
+      addRateRow(body, model, `${long.inclusive ? '<' : '≤'} ${threshold}`, model);
+      addRateRow(body, model, `${long.inclusive ? '≥' : '>'} ${threshold}`, long);
+    } else {
+      addRateRow(body, model, data.platform === 'subq' ? 'Flat rate' : '—', model);
+    }
   });
+}
+
+function addRateRow(body, model, inputBand, rates) {
+  const row = body.insertRow();
+  const heading = document.createElement('th');
+  heading.scope = 'row';
+  heading.textContent = model.model;
+  row.appendChild(heading);
+  row.insertCell().textContent = inputBand;
+  [rates.input, rates.cache_read, rates.output, rates.cache_write_5m, rates.cache_write_1h]
+    .forEach((value) => { row.insertCell().textContent = value == null ? '—' : unitPrice.format(value); });
+  row.insertCell().textContent = model.min_cacheable ? tokenCount.format(model.min_cacheable) : '—';
 }
 
 $('e-platform').addEventListener('change', () => loadModels($('e-model'), $('e-platform').value));
@@ -262,8 +298,8 @@ LLMS_TXT = """# LLM Prompt Cost
 
 Base URL: https://llmpromptcost.site
 JSON API, no authentication. All amounts are USD; model rates are per million
-tokens. Prices cover Anthropic (Claude API), Google Vertex AI, OpenAI and
-Amazon Bedrock, including prompt-cache writes and reads.
+tokens. Prices cover the Claude API, OpenAI, the Gemini Developer API, xAI,
+SubQ, Google Vertex AI and Amazon Bedrock, including prompt-cache rates.
 
 Interactive docs: /
 Service descriptor: GET /api
@@ -274,7 +310,7 @@ OpenAPI: GET /openapi.json
 Price table for a platform.
 
 Query parameters:
-  platform  anthropic (default) | vertex | openai | bedrock
+  platform  anthropic (default) | vertex | openai | bedrock | gemini | xai | subq
   endpoint  Vertex endpoint or Bedrock route: global (default) | us | regional
   region    Bedrock source region: us-east-1 (default) | us-east-2 | us-west-2
 
@@ -282,7 +318,11 @@ Example:
   curl -s 'https://llmpromptcost.site/api/models?platform=anthropic'
 
 Returns {models: [{model, input, cache_write_5m, cache_write_1h, cache_read,
-output, min_cacheable, cache_ttls, cache_simulated, ...}]}.
+output, min_cacheable, cache_ttls, cache_simulated, ...}]}. For tiered models,
+long_context includes threshold_tokens, inclusive, and the long-context rates.
+If inclusive is true, the cutoff itself belongs to the long-context tier.
+Total input, including cached tokens, determines the tier. Gemini explicit
+cache storage is charged separately at $4.50 per million token-hours.
 
 ## POST /api/estimate
 
@@ -305,7 +345,7 @@ Cost one request from its parts. Body fields (all optional except prompt):
 
 Pricing options:
   model       model ID (default depends on platform)
-  platform    anthropic (default) | vertex | openai | bedrock
+  platform    anthropic (default) | vertex | openai | bedrock | gemini | xai | subq
   endpoint    Vertex endpoint or Bedrock route
   region      Bedrock region
   ttl         5m | 30m | 1h
@@ -353,7 +393,7 @@ Body:
   usage     required: a response containing usage, a bare usage object with
             model set, an array of responses, or a JSON/JSONL string
   model     fallback model when the record has none
-  platform  anthropic (default) | openai | bedrock
+  platform  anthropic (default) | openai | bedrock | gemini | xai | subq
   endpoint, region, ttl, batch, fast   pricing options
 
 Example:
